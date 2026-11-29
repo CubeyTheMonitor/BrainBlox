@@ -20,12 +20,15 @@ jobs:
       - name: Cross-compile ARMv5TE Linux baseline
         run: |
           docker run --rm -i -v "$GITHUB_WORKSPACE:/project" -w /project debian:bullseye bash -euxo pipefail <<'BUILD'
-          # Install the host cross compiler from the current amd64 mirror.
-          apt-get update
-          apt-get install -y --no-install-recommends g++-arm-linux-gnueabi binutils-arm-linux-gnueabi file ca-certificates
+          # Use the same signed archive for the host compiler and the target packages.
+          printf '%s\n' 'deb [arch=amd64 check-valid-until=no] http://snapshot.debian.org/archive/debian/20250701T000000Z/ bullseye main' > /etc/apt/sources.list
+          rm -f /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources
+          apt-get -o Acquire::Retries=3 update
+          apt-get -y --no-install-recommends install g++-arm-linux-gnueabi binutils-arm-linux-gnueabi file
           # Download target packages into a separate, empty package database.
           # Never install archived armel packages alongside host libc.
           mkdir -p /tmp/armapt/lists/partial /tmp/armapt/archives/partial /opt/armel-root /tmp/brainblox
+          dpkg --add-architecture armel
           touch /tmp/armapt/status
           printf '%s\n' 'deb [arch=armel check-valid-until=no] http://snapshot.debian.org/archive/debian/20250701T000000Z/ bullseye main' > /tmp/armapt/sources.list
           aptopts=(
@@ -52,9 +55,15 @@ jobs:
               ln -snf "$(realpath -m --relative-to="$(dirname "$link")" "/opt/armel-root$target")" "$link"
             fi
           done
+          # Do not place target libc linker scripts ahead of the cross toolchain.
+          mkdir -p /tmp/brainblox/link
+          for lib in libSDL.so libGL.so libGLU.so; do
+            test -e "/opt/armel-root/usr/lib/arm-linux-gnueabi/$lib"
+            ln -s "/opt/armel-root/usr/lib/arm-linux-gnueabi/$lib" "/tmp/brainblox/link/$lib"
+          done
           arm-linux-gnueabi-g++ -march=armv5te -mfloat-abi=soft -O2 -std=gnu++11 -Wall -fno-exceptions -DPC_BUILD \
-            -I/opt/armel-root/usr/include -I/opt/armel-root/usr/include/arm-linux-gnueabi \
-            -L/opt/armel-root/usr/lib/arm-linux-gnueabi \
+            -idirafter /opt/armel-root/usr/include -idirafter /opt/armel-root/usr/include/arm-linux-gnueabi \
+            -L/tmp/brainblox/link \
             -Wl,-rpath-link,/opt/armel-root/usr/lib/arm-linux-gnueabi:/opt/armel-root/lib/arm-linux-gnueabi \
             C_Engine/main.cpp -o /tmp/brainblox/BrainBlox -lSDL -lGL -lGLU
           file /tmp/brainblox/BrainBlox
