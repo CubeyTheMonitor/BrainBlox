@@ -1,0 +1,42 @@
+name: BrainBlox CE graphics probe
+on:
+  workflow_dispatch:
+  push:
+    branches: [Complete-Rework]
+    paths:
+      - 'experiments/braince/**'
+      - '.github/workflows/braince.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install pinned Brain Hackers CE compiler
+        run: |
+          curl --fail --location --retry 3 -o "$RUNNER_TEMP/cegcc.zip" https://github.com/brain-hackers/cegcc-build/releases/download/2026-04-14-154823/cegcc-x86_64-2026-04-14-154823.zip
+          unzip -q "$RUNNER_TEMP/cegcc.zip" -d "$RUNNER_TEMP/cegcc"
+          chmod -R u+rx "$RUNNER_TEMP/cegcc"
+          compiler=$(find "$RUNNER_TEMP/cegcc" -name arm-mingw32ce-g++ | head -n 1)
+          test -n "$compiler"
+          dirname "$compiler" >> "$GITHUB_PATH"
+      - name: Compile and package native CE graphics test
+        run: |
+          dest='package/アプリ/BrainBlox Test'
+          mkdir -p "$dest"
+          arm-mingw32ce-g++ -std=c++17 -O2 -Wall -march=armv5tej -mcpu=arm926ej-s -static -s experiments/braince/graphics_probe.cpp -o "$dest/AppMain.exe" -lcoredll
+          file "$dest/AppMain.exe"
+          arm-mingw32ce-objdump -p "$dest/AppMain.exe" > imports.txt
+          cat imports.txt
+          touch "$dest/index.din" "$dest/AppMain.cfg"
+          cd package
+          zip -r ../brainblox-ce-test.zip .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: brainblox-ce-test
+          path: brainblox-ce-test.zip
+          if-no-files-found: error
