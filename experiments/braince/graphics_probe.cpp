@@ -5,6 +5,9 @@
 #include <windows.h>
 #include <stdint.h>
 #include <string.h>
+#include <stdlib.h>
+#include <ctype.h>
+#include <math.h>
 
 static const int OW=256,OH=192,NEAR_Z=12;
 static const int widths[]={128,160,192,256},heights[]={96,120,144,192};
@@ -24,7 +27,10 @@ static int moveRemX,moveRemZ,lastKey;
 static const DWORD SIM_MS=33;
 static int fps,rAvg,uAvg,bAvg,frames;
 static int camX=0,camZ=-190,yaw=0;
-static const int camY=58;
+static int camY=58,spawnX=0,spawnY=58,spawnZ=-190;
+static bool imported=false;
+static int skipped=0,approxRot=0;
+static const int MAX_BOXES=512;
 static const int sin128[128]={0,50,100,150,200,249,297,345,392,438,483,526,569,610,650,688,724,759,792,822,851,878,903,926,946,964,980,993,1004,1013,1019,1023,1024,1023,1019,1013,1004,993,980,964,946,926,903,878,851,822,792,759,724,688,650,610,569,526,483,438,392,345,297,249,200,150,100,50,0,-50,-100,-150,-200,-249,-297,-345,-392,-438,-483,-526,-569,-610,-650,-688,-724,-759,-792,-822,-851,-878,-903,-926,-946,-964,-980,-993,-1004,-1013,-1019,-1023,-1024,-1023,-1019,-1013,-1004,-993,-980,-964,-946,-926,-903,-878,-851,-822,-792,-759,-724,-688,-650,-610,-569,-526,-483,-438,-392,-345,-297,-249,-200,-150,-100,-50};
 static int lo(int a,int b){return a<b?a:b;}
 static int hi(int a,int b){return a>b?a:b;}
@@ -36,7 +42,7 @@ static uint16_t shade(uint16_t c,int light){
 struct V {int x,y,z;};
 struct P {int x,y;};
 struct Box {int x0,y0,z0,x1,y1,z1;uint16_t c;};
-static const Box blocks[]={
+static const Box demoBlocks[]={
     {-95,0,-40,-42,44,15,0xf945},{38,0,5,95,68,65,0x24bf},
     {-30,0,85,30,22,145,0xffc0},{-30,22,104,30,44,145,0xfcc0},
     {-30,44,123,30,66,145,0xfaa0},{-150,0,140,-102,112,195,0xd1de},
@@ -45,9 +51,157 @@ static const Box blocks[]={
     {-110,105,240,110,125,285,0xdefb},
     {-165,0,-110,-135,75,-80,0x07e0},{130,0,-90,163,38,-55,0xf81f}
 };
-static const int NB=sizeof(blocks)/sizeof(blocks[0]);
+static Box blocks[MAX_BOXES];
+static int NB=0;
+static TCHAR mapStatus[100]=TEXT("Built-in map");
 struct Poly {P p[5];int n,depth;uint16_t color;};
-static Poly polys[NB*6];
+static Poly polys[MAX_BOXES*6];
+// Bounded, read-only XML place importer. No scripts or external entities.
+struct PartData {
+    int depth;bool workspace,part,spawn,hasPos,hasSize;
+    double pos[3],size[3],rot[9],transparency;
+    int brick;unsigned long color;bool hasColor;
+};
+static bool same(const char* a,const char* b){return strcmp(a,b)==0;}
+static bool attr(const char* p,const char* end,const char* name,char* out,int cap){
+    while(p<end){
+        while(p<end&&isspace((unsigned char)*p))++p;
+        const char* a=p;while(p<end&&!isspace((unsigned char)*p)&&*p!='='&&*p!='/')++p;
+        int len=(int)(p-a);if(!len){++p;continue;}
+        while(p<end&&isspace((unsigned char)*p))++p;
+        if(p==end||*p!='=')continue;
+        ++p;while(p<end&&isspace((unsigned char)*p))++p;
+        if(p==end||(*p!='"'&&*p!='\''))return false;
+        char q=*p++;const char* v=p;while(p<end&&*p!=q)++p;
+        if(p==end)return false;
+        if(len==(int)strlen(name)&&!strncmp(a,name,len)){
+            int n=lo(cap-1,(int)(p-v));memcpy(out,v,n);out[n]=0;return true;
+        }++p;
+    }return false;
+}
+static uint16_t brickColor(int id){
+    switch(id){
+    case 1:return rgb(242,243,243);case 5:return rgb(215,197,154);
+    case 21:return rgb(196,40,28);case 23:return rgb(13,105,172);
+    case 24:return rgb(245,205,48);case 26:return rgb(27,42,53);
+    case 28:return rgb(40,127,71);case 37:return rgb(75,151,75);
+    case 194:return rgb(163,162,165);case 199:return rgb(99,95,98);
+    case 101:return rgb(218,134,122);case 102:return rgb(110,153,202);
+    case 106:return rgb(218,133,65);case 119:return rgb(164,189,71);
+    default:return rgb(163,162,165);
+    }
+}
+static bool finiteValue(double v){return v>=-1500&&v<=1500;}
+static void finishPart(const PartData& p,bool& gotSpawn){
+    if(!p.part||!p.workspace)return;
+    if(!p.hasPos||!p.hasSize||p.transparency>=0.99||NB>=MAX_BOXES){++skipped;return;}
+    double half[3]={};bool rotated=false;
+    for(int i=0;i<3;++i){
+        if(!finiteValue(p.pos[i])||!(p.size[i]>0&&p.size[i]<=1500)){++skipped;return;}
+        for(int j=0;j<3;++j){
+            double v=p.rot[3*i+j];if(!(v>=-1.01&&v<=1.01)){++skipped;return;}
+            half[i]+=fabs(v)*p.size[j]*4;
+            if(fabs(v-(i==j?1.0:0.0))>0.01)rotated=true;
+        }
+    }
+    int low[3],high[3];
+    for(int i=0;i<3;++i){int center=(int)(p.pos[i]*8);int radius=hi(1,(int)ceil(half[i]));low[i]=center-radius;high[i]=center+radius;}
+    uint16_t c=p.hasColor?rgb((p.color>>16)&255,(p.color>>8)&255,p.color&255):brickColor(p.brick);
+    blocks[NB++]={low[0],low[1],low[2],high[0],high[1],high[2],c};
+    if(rotated)++approxRot;
+    if(p.spawn&&!gotSpawn){spawnX=(low[0]+high[0])/2;spawnZ=(low[2]+high[2])/2;spawnY=high[1]+58;gotSpawn=true;}
+}
+static bool parsePlace(const char* xml){
+    static PartData stack[64];int sp=0,depth=0,propertyDepth=0;
+    char property[48]={};bool gotSpawn=false,root=false;
+    const char* p=xml;
+    while(*p){
+        const char* a=strchr(p,'<');if(!a)break;
+        if(!strncmp(a,"<!--",4)){p=strstr(a+4,"-->");if(!p)return false;p+=3;continue;}
+        if(!strncmp(a,"<![CDATA[",9)){p=strstr(a+9,"]]>");if(!p)return false;p+=3;continue;}
+        if(!strncmp(a,"<!",2))return false; // no DTD
+        if(!strncmp(a,"<?",2)){p=strstr(a+2,"?>");if(!p)return false;p+=2;continue;}
+        const char* e=a+1;char quote=0;
+        for(;*e;++e){if(quote){if(*e==quote)quote=0;}else if(*e=='"'||*e=='\'')quote=*e;else if(*e=='>')break;}
+        if(!*e)return false;
+        bool close=a[1]=='/',self=e>a+1&&e[-1]=='/';
+        const char* n=a+1+(close?1:0),*ne=n;while(ne<e&&!isspace((unsigned char)*ne)&&*ne!='/')++ne;
+        char tag[48]={};int len=lo(47,(int)(ne-n));memcpy(tag,n,len);
+        if(close){
+            if(depth<=0)return false;
+            if(depth==propertyDepth){propertyDepth=0;property[0]=0;}
+            if(same(tag,"Item")&&sp&&stack[sp-1].depth==depth){finishPart(stack[--sp],gotSpawn);}
+            --depth;p=e+1;continue;
+        }
+        ++depth;if(depth>256)return false;
+        if(same(tag,"roblox")&&depth==1)root=true;
+        if(same(tag,"Item")){
+            if(sp>=64)return false;
+            char cls[48]={};attr(ne,e,"class",cls,sizeof(cls));
+            bool inside=sp&&stack[sp-1].workspace;
+            PartData t={};t.depth=depth;t.workspace=inside||same(cls,"Workspace");
+            t.spawn=same(cls,"SpawnLocation");t.part=same(cls,"Part")||t.spawn||same(cls,"WedgePart")||same(cls,"TrussPart")||same(cls,"MeshPart");
+            t.brick=194;t.rot[0]=t.rot[4]=t.rot[8]=1;
+            stack[sp++]=t;
+        }else if(sp&&stack[sp-1].part){
+            PartData& t=stack[sp-1];
+            if(depth==t.depth+2){
+                property[0]=0;attr(ne,e,"name",property,sizeof(property));propertyDepth=depth;
+                const char* v=e+1;char* end=NULL;
+                if(same(property,"BrickColor")){long x=strtol(v,&end,10);if(end!=v&&x>=0&&x<10000)t.brick=(int)x;}
+                if(same(property,"Transparency")){double x=strtod(v,&end);if(end!=v)t.transparency=x;}
+                if(same(property,"Color3uint8")||same(property,"Color")){unsigned long x=strtoul(v,&end,10);if(end!=v){t.color=x;t.hasColor=true;}}
+            }else if(propertyDepth&&depth==propertyDepth+1){
+                char* end=NULL;double v=strtod(e+1,&end);
+                if(end!=e+1){
+                    int axis=same(tag,"X")?0:same(tag,"Y")?1:same(tag,"Z")?2:-1;
+                    if(axis>=0&&(same(property,"size")||same(property,"Size"))){t.size[axis]=v;t.hasSize=true;}
+                    if(axis>=0&&(same(property,"CFrame")||same(property,"CoordinateFrame")||same(property,"Position"))){t.pos[axis]=v;t.hasPos=true;}
+                    if(same(property,"CFrame")||same(property,"CoordinateFrame")){
+                        if(strlen(tag)==3&&tag[0]=='R'&&tag[1]>='0'&&tag[1]<='2'&&tag[2]>='0'&&tag[2]<='2')t.rot[(tag[1]-'0')*3+tag[2]-'0']=v;
+                    }
+                }
+            }
+        }
+        if(self){if(same(tag,"Item")&&sp&&stack[sp-1].depth==depth)finishPart(stack[--sp],gotSpawn);if(depth==propertyDepth){propertyDepth=0;property[0]=0;}--depth;}
+        p=e+1;
+    }
+    if(!root||depth||sp||!NB)return false;
+    if(!gotSpawn){
+        // Prefer a broad, thin floor near the origin when no spawn exists.
+        int best=-1;long bestArea=0;
+        for(int i=0;i<NB;++i){const Box& b=blocks[i];int x=b.x1-b.x0,z=b.z1-b.z0,y=b.y1-b.y0;long area=(long)x*z;
+            if(y<=32&&x>=64&&z>=64&&area>bestArea){best=i;bestArea=area;}}
+        if(best>=0){const Box& b=blocks[best];spawnX=(b.x0+b.x1)/2;spawnZ=(b.z0+b.z1)/2;spawnY=b.y1+58;}
+        else {spawnX=blocks[0].x0-40;spawnZ=blocks[0].z0-100;spawnY=blocks[0].y0+58;}
+    }return true;
+}
+static void resetPosition(){camX=spawnX;camY=spawnY;camZ=spawnZ;yaw=0;moveRemX=moveRemZ=0;}
+static void loadDemo(){
+    NB=sizeof(demoBlocks)/sizeof(demoBlocks[0]);memcpy(blocks,demoBlocks,sizeof(demoBlocks));
+    imported=false;spawnX=0;spawnY=58;spawnZ=-190;resetPosition();
+}
+static bool loadPlace(){
+    TCHAR path[MAX_PATH];DWORD n=GetModuleFileName(NULL,path,MAX_PATH);
+    if(!n||n>=MAX_PATH)return false;
+    TCHAR* end=path+n;while(end>path&&end[-1]!=TEXT('\\'))--end;
+    if(end-path+16>=MAX_PATH)return false;
+    lstrcpy(end,TEXT("map.rbxlx"));
+    HANDLE f=CreateFile(path,GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);
+    if(f==INVALID_HANDLE_VALUE){lstrcpy(end,TEXT("map.rbxl"));f=CreateFile(path,GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);}
+    if(f==INVALID_HANDLE_VALUE){lstrcpy(mapStatus,TEXT("No map.rbxlx / map.rbxl; demo"));return false;}
+    DWORD size=GetFileSize(f,NULL),got=0;
+    if(size==0||size>4*1024*1024){CloseHandle(f);lstrcpy(mapStatus,TEXT("Map exceeds 4 MB or empty; demo"));return false;}
+    char* buf=(char*)malloc(size+1);
+    if(!buf){CloseHandle(f);lstrcpy(mapStatus,TEXT("Map allocation failed; demo"));return false;}
+    bool ok=ReadFile(f,buf,size,&got,NULL)&&got==size;CloseHandle(f);buf[size]=0;
+    NB=skipped=approxRot=0;
+    if(ok&&strncmp(buf,"<roblox!",8)!=0)ok=parsePlace(buf);else ok=false;
+    free(buf);
+    if(!ok){lstrcpy(mapStatus,TEXT("Unsupported/invalid XML map; demo"));return false;}
+    imported=true;resetPosition();
+    wsprintf(mapStatus,TEXT("XML %d parts | %d skipped | %d rotated"),NB,skipped,approxRot);return true;
+}
 static int np;
 static int sy,cy;
 static V camera(V p){
@@ -58,7 +212,7 @@ static V camera(V p){
 }
 static V intersectNear(V a,V b){
     int n=NEAR_Z-a.z,d=b.z-a.z;
-    return {a.x+(b.x-a.x)*n/d,a.y+(b.y-a.y)*n/d,NEAR_Z};
+    return {a.x+(int)((int64_t)(b.x-a.x)*n/d),a.y+(int)((int64_t)(b.y-a.y)*n/d),NEAR_Z};
 }
 static bool project(const V* world,uint16_t color,Poly& out){
     V in[4],clipped[6];int n=0;
@@ -92,7 +246,7 @@ static void drawPoly(const Poly& p){
             P a=p.p[i],b=p.p[(i+1)%p.n];
             if(a.y>b.y){P t=a;a=b;b=t;}
             if(y<a.y||y>=b.y)continue;
-            int x=a.x+(b.x-a.x)*(y-a.y)/(b.y-a.y);
+            int x=a.x+(int)((int64_t)(b.x-a.x)*(y-a.y)/(b.y-a.y));
             left=lo(left,x);right=hi(right,x);
         }
         left=hi(0,left);right=lo(W-1,right);
@@ -116,9 +270,9 @@ static void render(){
     sy=sin128[yaw&127];cy=sin128[(yaw+32)&127];
     uint16_t sky=rgb(135,190,235),ground=rgb(101,156,73);
     int horizon=clamp(H/2-(W*5/8)*248/993,0,H);
-    for(int i=0;i<W*H;++i)pixels[i]=i<horizon*W?sky:ground;
+    for(int i=0;i<W*H;++i)pixels[i]=(imported||i<horizon*W)?sky:ground;
     // Checkerboard baseplate, drawn before solid objects.
-    for(int z=-480;z<480;z+=80)for(int x=-480;x<480;x+=80){
+    if(!imported)for(int z=-480;z<480;z+=80)for(int x=-480;x<480;x+=80){
         V v[4]={{x,0,z},{x+80,0,z},{x+80,0,z+80},{x,0,z+80}};
         Poly p;
         if(project(v,((x/80+z/80)&1)?rgb(98,151,70):rgb(111,166,80),p))drawPoly(p);
@@ -148,9 +302,10 @@ static void upscale(){
     }
 }
 static bool freeAt(int x,int z){
-    if(x<-390||x>390||z<-390||z>390)return false;
+    if(imported){if(x<spawnX-3000||x>spawnX+3000||z<spawnZ-3000||z>spawnZ+3000)return false;}
+    else if(x<-390||x>390||z<-390||z>390)return false;
     for(int i=0;i<NB;++i){const Box& b=blocks[i];
-        if(b.y0<camY&&x>b.x0-10&&x<b.x1+10&&z>b.z0-10&&z<b.z1+10)return false;
+        if(b.y0<camY&&b.y1>camY-54&&x>b.x0-10&&x<b.x1+10&&z>b.z0-10&&z<b.z1+10)return false;
     }return true;
 }
 // Fixed simulation step independent of rendering frequency.
@@ -203,10 +358,10 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         bi.header.biPlanes=1;bi.header.biBitCount=16;bi.header.biCompression=BI_BITFIELDS;
         bi.masks[0]=0xf800;bi.masks[1]=0x07e0;bi.masks[2]=0x001f;
         void* ptr=NULL;if(memdc)bitmap=CreateDIBSection(memdc,(BITMAPINFO*)&bi,DIB_RGB_COLORS,&ptr,NULL,0);
-        if(!bitmap||!ptr){MessageBox(hwnd,TEXT("RGB565 bitmap failed"),TEXT("BrainBlox V5.1"),MB_OK);return -1;}
+        if(!bitmap||!ptr){MessageBox(hwnd,TEXT("RGB565 bitmap failed"),TEXT("BrainBlox V6"),MB_OK);return -1;}
         oldbitmap=SelectObject(memdc,bitmap);dib=(uint16_t*)ptr;
         if(!oldbitmap||oldbitmap==(HGDIOBJ)-1){oldbitmap=NULL;return -1;}
-        setMode(0);layout(hwnd);lastStep=GetTickCount();resetStats();SetTimer(hwnd,1,33,NULL);return 0;
+        loadDemo();if(!loadPlace())loadDemo();setMode(3);layout(hwnd);lastStep=GetTickCount();resetStats();SetTimer(hwnd,1,33,NULL);return 0;
     }
     case WM_SIZE:layout(hwnd);InvalidateRect(hwnd,NULL,FALSE);return 0;
     case WM_TIMER:step(GetTickCount());dirty=true;InvalidateRect(hwnd,&viewRect,FALSE);return 0;
@@ -238,7 +393,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
             SetTextColor(dc,RGB(255,255,255));SetBkMode(dc,TRANSPARENT);
             TCHAR line[128];wsprintf(line,TEXT("V5.1 %dx%d | %d FPS | R%d U%d B%d ms"),W,H,fps,rAvg,uAvg,bAvg);
             RECT row={0,h-48,w,h-24};DrawText(dc,line,-1,&row,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
-            wsprintf(line,TEXT("M: res | F: %s | Key %d | %d,%d"),uncapped?TEXT("fast"):TEXT("30"),lastKey,camX,camZ);
+            wsprintf(line,TEXT("%s | M: res / L: map"),mapStatus);
             DrawText(dc,line,-1,&modeRect,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
             DrawText(dc,TEXT("Exit"),-1,&exitRect,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
         }
@@ -250,7 +405,8 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         if(first&&wp=='M')switchMode(hwnd);
         if(first&&wp=='F'){uncapped=!uncapped;KillTimer(hwnd,1);SetTimer(hwnd,1,uncapped?10:33,NULL);resetStats();InvalidateRect(hwnd,&statusRect,FALSE);}
         if(first&&wp==VK_SPACE)demo=!demo;
-        if(first&&wp=='R'){camX=0;camZ=-190;yaw=0;demo=false;moveRemX=moveRemZ=0;}
+        if(first&&wp=='R'){resetPosition();demo=false;}
+        if(first&&wp=='L'){if(imported){loadDemo();lstrcpy(mapStatus,TEXT("Built-in map"));}else if(!loadPlace())loadDemo();resetStats();InvalidateRect(hwnd,NULL,FALSE);}
         return 0;
     }
     case WM_KEYUP:if(wp<256)keys[wp]=false;return 0;
