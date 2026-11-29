@@ -495,7 +495,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         lastKey=(int)wp;bool first=wp<256&&!keys[wp];if(wp<256)keys[wp]=true;
         if(first&&wp=='M')switchMode(hwnd);
         if(first&&wp=='F'){uncapped=!uncapped;KillTimer(hwnd,1);SetTimer(hwnd,1,uncapped?10:33,NULL);resetStats();InvalidateRect(hwnd,&statusRect,FALSE);}
-        if(first&&wp==VK_SPACE)jumpPending=true;
+        if(first&&(wp==VK_SPACE||wp==VK_RETURN))jumpPending=true;
         if(first&&wp=='C')firstPerson=!firstPerson;
         if(first&&wp=='R')resetPosition();
         if(first&&wp=='T'){if(imported){loadDemo();lstrcpy(mapStatus,TEXT("Built-in map"));}else if(!loadPlace())loadDemo();resetStats();InvalidateRect(hwnd,NULL,FALSE);}
