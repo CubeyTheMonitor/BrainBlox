@@ -1,4 +1,4 @@
-// Independent BrainBlox CE V7 player and camera prototype.
+// Independent BrainBlox CE V8 fullscreen and menus.
 // No OpenBLOX assets or engine code; standard GDI only.
 #define UNICODE
 #define _UNICODE
@@ -8,12 +8,28 @@
 #include <stdlib.h>
 #include <ctype.h>
 #include <math.h>
+#include <stdio.h>
 
-static const int OW=256,OH=192,NEAR_Z=12;
-static const int widths[]={128,160,192,256},heights[]={96,120,144,192};
-static int mode=0,W=128,H=96;
-static uint16_t pixels[OW*OH];
-static int xmap[OW],ymap[OH];
+static const int MAX_W=800,MAX_H=480,NEAR_Z=12;
+static int OW=256,OH=192,mode=1,W=128,H=96;
+static const int scales[]={33,50,67,100};
+static uint16_t pixels[MAX_W*MAX_H];
+static int xmap[MAX_W],ymap[MAX_H];
+enum Screen { TITLE, MAIN, MAPS, SETTINGS, PAUSE, GAME };
+static Screen screen=TITLE,settingsBack=MAIN;
+static int selection=0,mapScroll=0,sensitivity=1;
+static bool showFPS=false,musicEnabled=true,compact=false;
+static TCHAR baseDir[MAX_PATH],mapPaths[65][MAX_PATH],mapNames[65][MAX_PATH];
+static int mapCount=1;
+static bool audioOK=false,musicPlaying=false;
+static bool menuEnterHeld=false;
+typedef BOOL (WINAPI *SoundProc)(LPCWSTR,HMODULE,DWORD);
+static SoundProc soundProc=NULL;
+static HMODULE soundLib=NULL;
+static HFONT titleFont=NULL;
+static TCHAR audioStatus[64]=TEXT("Not tested");
+static RECT menuRows[8];
+static int shownRows=0;
 static HDC memdc;
 static HBITMAP bitmap;
 static HGDIOBJ oldbitmap;
@@ -185,14 +201,8 @@ static void loadDemo(){
     NB=sizeof(demoBlocks)/sizeof(demoBlocks[0]);memcpy(blocks,demoBlocks,sizeof(demoBlocks));
     imported=false;spawnX=0;spawnY=58;spawnZ=-190;resetPosition();
 }
-static bool loadPlace(){
-    TCHAR path[MAX_PATH];DWORD n=GetModuleFileName(NULL,path,MAX_PATH);
-    if(!n||n>=MAX_PATH)return false;
-    TCHAR* end=path+n;while(end>path&&end[-1]!=TEXT('\\'))--end;
-    if(end-path+16>=MAX_PATH)return false;
-    lstrcpy(end,TEXT("map.rbxlx"));
+static bool loadPlace(const TCHAR* path){
     HANDLE f=CreateFile(path,GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);
-    if(f==INVALID_HANDLE_VALUE){lstrcpy(end,TEXT("map.rbxl"));f=CreateFile(path,GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);}
     if(f==INVALID_HANDLE_VALUE){lstrcpy(mapStatus,TEXT("No map.rbxlx / map.rbxl; demo"));return false;}
     DWORD size=GetFileSize(f,NULL),got=0;
     if(size==0||size>4*1024*1024){CloseHandle(f);lstrcpy(mapStatus,TEXT("Map exceeds 4 MB or empty; demo"));return false;}
@@ -340,7 +350,7 @@ static void render(){
     for(int i=0;i<np;++i)drawPoly(polys[i]);
 }
 static void setMode(int m){
-    mode=m;W=widths[m];H=heights[m];
+    mode=m;W=hi(2,OW*scales[m]/100);H=hi(2,OH*scales[m]/100);
     for(int x=0;x<OW;++x)xmap[x]=x*W/OW;
     for(int y=0;y<OH;++y)ymap[y]=y*H/OH;
     dirty=true;
@@ -392,10 +402,10 @@ static void verticalStep(){
     if(playerY<spawnY-1200)resetPosition();
 }
 static void simulate(){
-    if(keys[VK_LEFT]||keys['J']||keys['Q'])yaw=(yaw+127)&127;
-    if(keys[VK_RIGHT]||keys['L']||keys['E'])yaw=(yaw+1)&127;
-    if(keys[VK_UP]||keys['I'])pitch=hi(-8,pitch-1);
-    if(keys[VK_DOWN]||keys['K'])pitch=lo(22,pitch+1);
+    if(keys[VK_LEFT]||keys['J']||keys['Q'])yaw=(yaw+128-sensitivity)&127;
+    if(keys[VK_RIGHT]||keys['L']||keys['E'])yaw=(yaw+sensitivity)&127;
+    if(keys[VK_UP]||keys['I'])pitch=hi(-8,pitch-sensitivity);
+    if(keys[VK_DOWN]||keys['K'])pitch=lo(22,pitch+sensitivity);
     int f=(keys['W']?1:0)-(keys['S']?1:0);
     int s=(keys['D']?1:0)-(keys['A']?1:0);
     int oldX=playerX,oldZ=playerZ;
@@ -421,105 +431,281 @@ static void step(DWORD now){
     simAccum+=elapsed>132?132:elapsed;
     while(simAccum>=SIM_MS){simulate();simAccum-=SIM_MS;}
 }
-static void layout(HWND hwnd){
-    RECT r;GetClientRect(hwnd,&r);int w=r.right,h=r.bottom;
-    int x=hi(0,(w-OW)/2),y=hi(0,(h-48-OH)/2);
-    viewRect={x,y,x+OW,y+OH};
-    statusRect={0,hi(0,h-48),w,h};
-    modeRect={0,hi(0,h-24),w*3/4,h};
-    exitRect={w*3/4,hi(0,h-24),w,h};
+static bool appPath(TCHAR* out,const TCHAR* suffix){
+    if(!baseDir[0]||lstrlen(baseDir)+lstrlen(suffix)>=MAX_PATH)return false;
+    lstrcpy(out,baseDir);lstrcat(out,suffix);return true;
+}
+static void initPath(){
+    DWORD n=GetModuleFileName(NULL,baseDir,MAX_PATH);
+    if(!n||n>=MAX_PATH){baseDir[0]=0;return;}
+    while(n&&baseDir[n-1]!=TEXT('\\'))--n;
+    if(!n){baseDir[0]=0;return;}baseDir[n]=0;
+}
+static void readSettings(){
+    TCHAR path[MAX_PATH];if(!appPath(path,TEXT("settings.ini")))return;
+    HANDLE f=CreateFile(path,GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);
+    if(f==INVALID_HANDLE_VALUE)return;
+    char buf[256];DWORD got=0;
+    bool ok=ReadFile(f,buf,sizeof(buf)-1,&got,NULL);CloseHandle(f);if(!ok)return;buf[got]=0;
+    int m,u,h,mu,se,co;
+    if(sscanf(buf,"resolution=%d\nfaster=%d\nfps=%d\nmusic=%d\nsensitivity=%d\ncompact=%d",&m,&u,&h,&mu,&se,&co)==6){
+        mode=clamp(m,0,3);uncapped=u!=0;showFPS=h!=0;musicEnabled=mu!=0;sensitivity=clamp(se,1,3);compact=co!=0;
+    }
+}
+static void saveSettings(){
+    TCHAR path[MAX_PATH];if(!appPath(path,TEXT("settings.ini")))return;
+    HANDLE f=CreateFile(path,GENERIC_WRITE,0,NULL,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);
+    if(f==INVALID_HANDLE_VALUE)return;
+    char buf[256];int n=sprintf(buf,"resolution=%d\nfaster=%d\nfps=%d\nmusic=%d\nsensitivity=%d\ncompact=%d\n",mode,(int)uncapped,(int)showFPS,(int)musicEnabled,sensitivity,(int)compact);
+    DWORD written;WriteFile(f,buf,n,&written,NULL);CloseHandle(f);
+}
+// Resolve audio dynamically so firmware without PlaySound can still run.
+static void initAudio(){
+    const TCHAR* libs[]={TEXT("coredll.dll"),TEXT("winmm.dll")};
+    for(int i=0;i<2;++i){
+        HMODULE lib=LoadLibrary(libs[i]);if(!lib)continue;
+        FARPROC p=GetProcAddress(lib,TEXT("PlaySoundW"));
+        if(!p)p=GetProcAddress(lib,TEXT("PlaySound"));
+        if(p){soundLib=lib;soundProc=(SoundProc)p;audioOK=true;return;}
+        FreeLibrary(lib);
+    }
+    lstrcpy(audioStatus,TEXT("Audio API unavailable"));
+}
+static void stopMusic(){
+    if(musicPlaying&&soundProc)soundProc(NULL,NULL,0);
+    musicPlaying=false;
+}
+static void updateMusic(){
+    bool wanted=musicEnabled&&(screen==TITLE||screen==MAIN||screen==MAPS||(screen==SETTINGS&&settingsBack==MAIN));
+    if(!wanted){stopMusic();return;}
+    if(musicPlaying||!audioOK)return;
+    TCHAR path[MAX_PATH];if(!appPath(path,TEXT("menu.wav")))return;
+    if(GetFileAttributes(path)==0xffffffffu){lstrcpy(audioStatus,TEXT("menu.wav missing"));return;}
+    musicPlaying=soundProc(path,NULL,0x20000u|1u|2u|8u)!=FALSE;
+    lstrcpy(audioStatus,musicPlaying?TEXT("Playing WAV"):TEXT("WAV playback failed"));
+}
+static void addMap(const TCHAR* suffix,const TCHAR* name){
+    if(mapCount>=65||!appPath(mapPaths[mapCount],suffix))return;
+    lstrcpy(mapNames[mapCount],name);++mapCount;
+}
+static void findMaps(){
+    mapCount=1;mapScroll=0;lstrcpy(mapNames[0],TEXT("Built-in test world"));
+    TCHAR path[MAX_PATH];const TCHAR* names[]={TEXT("map.rbxlx"),TEXT("map.rbxl")};
+    for(int i=0;i<2;++i)if(appPath(path,names[i])&&GetFileAttributes(path)!=0xffffffffu)addMap(names[i],names[i]);
+    if(!appPath(path,TEXT("maps\\*")))return;
+    WIN32_FIND_DATA fd;HANDLE h=FindFirstFile(path,&fd);if(h==INVALID_HANDLE_VALUE)return;
+    do{
+        if(fd.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)continue;
+        const TCHAR* ext=fd.cFileName+lstrlen(fd.cFileName);
+        while(ext>fd.cFileName&&*ext!=TEXT('.'))--ext;
+        if(lstrcmpi(ext,TEXT(".rbxlx"))&&lstrcmpi(ext,TEXT(".rbxl")))continue;
+        TCHAR rel[MAX_PATH];if(lstrlen(fd.cFileName)+6>=MAX_PATH)continue;
+        lstrcpy(rel,TEXT("maps\\"));lstrcat(rel,fd.cFileName);addMap(rel,fd.cFileName);
+    }while(mapCount<65&&FindNextFile(h,&fd));
+    FindClose(h);
 }
 static void resetStats(){
-    interval=GetTickCount();frames=fps=rAvg=uAvg=bAvg=0;
-    rTotal=uTotal=bTotal=0;
+    interval=GetTickCount();frames=fps=rAvg=uAvg=bAvg=0;rTotal=uTotal=bTotal=0;
 }
-static void fill(HDC dc,int x,int y,int w,int h){
-    if(w<=0||h<=0)return;
-    RECT r={x,y,x+w,y+h};FillRect(dc,&r,(HBRUSH)GetStockObject(BLACK_BRUSH));
+static bool layout(HWND hwnd){
+    RECT r;GetClientRect(hwnd,&r);int w=r.right,h=r.bottom;
+    if(w<4||h<30)return false;
+    int nw=lo(MAX_W,compact?lo(w,256):w)&~1;
+    int nh=lo(MAX_H,compact?lo(h-24,192):h-24);
+    if(!bitmap||nw!=OW||nh!=OH){
+        struct Info{BITMAPINFOHEADER header;DWORD masks[3];} bi={};
+        bi.header.biSize=sizeof(BITMAPINFOHEADER);bi.header.biWidth=nw;bi.header.biHeight=-nh;
+        bi.header.biPlanes=1;bi.header.biBitCount=16;bi.header.biCompression=BI_BITFIELDS;
+        bi.masks[0]=0xf800;bi.masks[1]=0x07e0;bi.masks[2]=0x001f;
+        void* ptr=NULL;HBITMAP next=CreateDIBSection(memdc,(BITMAPINFO*)&bi,DIB_RGB_COLORS,&ptr,NULL,0);
+        if(!next||!ptr){if(next)DeleteObject(next);return false;}
+        HGDIOBJ prev=SelectObject(memdc,next);
+        if(!prev||prev==(HGDIOBJ)-1){DeleteObject(next);return false;}
+        if(bitmap)DeleteObject(bitmap);else oldbitmap=prev;
+        bitmap=next;dib=(uint16_t*)ptr;OW=nw;OH=nh;setMode(mode);
+    }
+    int x=(w-OW)/2,y=24+(h-24-OH)/2;
+    viewRect={x,y,x+OW,y+OH};statusRect={0,0,w,24};
+    modeRect={0,0,65,24};exitRect={w-65,0,w,24};return true;
 }
-static void switchMode(HWND hwnd){
-    setMode((mode+1)%4);resetStats();InvalidateRect(hwnd,NULL,FALSE);
+static void setScreen(HWND hwnd,Screen next){
+    KillTimer(hwnd,1);screen=next;selection=0;mapScroll=0;
+    memset(keys,0,sizeof(keys));jumpPending=false;moveRemX=moveRemZ=0;simAccum=0;
+    if(next==GAME){lastStep=GetTickCount();resetStats();dirty=true;SetTimer(hwnd,1,uncapped?10:33,NULL);}
+    updateMusic();InvalidateRect(hwnd,NULL,FALSE);
+}
+static void settings(HWND hwnd,Screen back){settingsBack=back;setScreen(hwnd,SETTINGS);}
+static int countRows(){switch(screen){case MAIN:return 3;case MAPS:return mapCount;case SETTINGS:return 7;case PAUSE:return 4;default:return 0;}}
+static void moveSelection(HWND hwnd,int delta){
+    int count=countRows();if(!count)return;selection=(selection+delta+count)%count;
+    if(screen==MAPS){if(selection<mapScroll)mapScroll=selection;if(selection>=mapScroll+shownRows&&shownRows>0)mapScroll=selection-shownRows+1;}
+    InvalidateRect(hwnd,NULL,FALSE);
+}
+static void startMap(HWND hwnd,int index){
+    if(index==0){loadDemo();lstrcpy(mapStatus,TEXT("Built-in map"));}
+    else if(!loadPlace(mapPaths[index])){
+        MessageBox(hwnd,mapStatus,TEXT("BrainBlox - Map not loaded"),MB_OK);return;
+    }
+    setScreen(hwnd,GAME);
+}
+static void back(HWND hwnd){
+    switch(screen){case GAME:setScreen(hwnd,PAUSE);break;case PAUSE:setScreen(hwnd,GAME);break;
+    case SETTINGS:saveSettings();setScreen(hwnd,settingsBack);break;case MAPS:setScreen(hwnd,MAIN);break;
+    case MAIN:setScreen(hwnd,TITLE);break;case TITLE:DestroyWindow(hwnd);break;}
+}
+static void activate(HWND hwnd,int dir=1){
+    if(screen==TITLE){setScreen(hwnd,MAIN);return;}
+    if(screen==MAIN){if(selection==0){findMaps();setScreen(hwnd,MAPS);}else if(selection==1)settings(hwnd,MAIN);else DestroyWindow(hwnd);}
+    else if(screen==MAPS)startMap(hwnd,selection);
+    else if(screen==PAUSE){
+        if(selection==0)setScreen(hwnd,GAME);else if(selection==1){resetPosition();setScreen(hwnd,GAME);}
+        else if(selection==2)settings(hwnd,PAUSE);else setScreen(hwnd,MAIN);
+    }else if(screen==SETTINGS){
+        switch(selection){
+        case 0:setMode((mode+dir+4)%4);break;
+        case 1:uncapped=!uncapped;break;
+        case 2:showFPS=!showFPS;break;
+        case 3:musicEnabled=!musicEnabled;updateMusic();break;
+        case 4:sensitivity=(sensitivity-1+dir+3)%3+1;break;
+        case 5:compact=!compact;if(!layout(hwnd)){compact=!compact;layout(hwnd);}break;
+        case 6:back(hwnd);return;
+        }
+        saveSettings();InvalidateRect(hwnd,NULL,FALSE);
+    }
+}
+static void rectColor(HDC dc,const RECT& r,COLORREF color){
+    HBRUSH b=CreateSolidBrush(color);if(b){FillRect(dc,&r,b);DeleteObject(b);}
+}
+static void labelAt(HDC dc,const TCHAR* text,RECT r,COLORREF color,UINT flags){
+    SetBkMode(dc,TRANSPARENT);SetTextColor(dc,color);DrawText(dc,text,-1,&r,flags|DT_SINGLELINE|DT_VCENTER);
+}
+static void drawMenu(HDC dc,const RECT& r){
+    int w=r.right,h=r.bottom;
+    rectColor(dc,r,RGB(214,218,222));
+    RECT header={0,0,w,40};rectColor(dc,header,RGB(67,87,113));
+    HGDIOBJ old=titleFont?SelectObject(dc,titleFont):NULL;
+    labelAt(dc,TEXT("BRAINBLOX"),header,RGB(255,255,255),DT_CENTER);
+    if(old)SelectObject(dc,old);
+    if(screen==TITLE){
+        RECT mid={0,h/2-35,w,h/2+5};labelAt(dc,TEXT("Sharp Brain Edition"),mid,RGB(45,55,70),DT_CENTER);
+        RECT prompt={w/5,h/2+15,w*4/5,h/2+48};rectColor(dc,prompt,RGB(245,245,245));
+        labelAt(dc,TEXT("Press ENTER to start"),prompt,RGB(20,40,65),DT_CENTER);
+        RECT footer={0,h-28,w,h};labelAt(dc,TEXT("V8  |  Offline edition"),footer,RGB(70,70,70),DT_CENTER);
+        shownRows=0;return;
+    }
+    const TCHAR* heading=screen==MAIN?TEXT("Main menu"):screen==MAPS?TEXT("Select a map"):screen==PAUSE?TEXT("Paused"):TEXT("Settings");
+    RECT sub={0,40,w,63};labelAt(dc,heading,sub,RGB(30,40,55),DT_CENTER);
+    int count=countRows(),rowH=hi(18,lo(29,(h-86)/hi(1,lo(count,7))));
+    shownRows=lo(7,hi(1,(h-86)/rowH));if(screen!=MAPS)shownRows=lo(shownRows,count);
+    if(screen==MAPS){if(selection<mapScroll)mapScroll=selection;if(selection>=mapScroll+shownRows)mapScroll=selection-shownRows+1;}
+    else if(selection>=mapScroll+shownRows)mapScroll=selection-shownRows+1;else if(selection<mapScroll)mapScroll=selection;
+    shownRows=lo(shownRows,count-mapScroll);
+    for(int i=0;i<shownRows;++i){
+        int item=i+mapScroll;RECT rr={w/9,64+i*rowH,w-w/9,64+(i+1)*rowH-2};menuRows[i]=rr;
+        rectColor(dc,rr,item==selection?RGB(48,94,153):RGB(244,244,244));
+        TCHAR txt[MAX_PATH+40]={};
+        if(screen==MAPS)lstrcpy(txt,mapNames[item]);
+        else if(screen==MAIN){const TCHAR* x[]={TEXT("Play"),TEXT("Settings"),TEXT("Exit")};lstrcpy(txt,x[item]);}
+        else if(screen==PAUSE){const TCHAR* x[]={TEXT("Resume"),TEXT("Respawn"),TEXT("Settings"),TEXT("Return to main menu")};lstrcpy(txt,x[item]);}
+        else switch(item){
+            case 0:wsprintf(txt,TEXT("Render resolution: %d%% (%dx%d)"),scales[mode],W,H);break;
+            case 1:wsprintf(txt,TEXT("Frame rate: %s"),uncapped?TEXT("Fast"):TEXT("30 FPS"));break;
+            case 2:wsprintf(txt,TEXT("FPS counter: %s"),showFPS?TEXT("On"):TEXT("Off"));break;
+            case 3:wsprintf(txt,TEXT("Menu music: %s"),musicEnabled?TEXT("On"):TEXT("Off"));break;
+            case 4:wsprintf(txt,TEXT("Camera sensitivity: %d"),sensitivity);break;
+            case 5:wsprintf(txt,TEXT("Viewport: %s"),compact?TEXT("Compact"):TEXT("Large"));break;
+            case 6:lstrcpy(txt,TEXT("Back"));break;
+        }
+        rr.left+=8;labelAt(dc,txt,rr,item==selection?RGB(255,255,255):RGB(25,35,50),DT_LEFT);
+    }
+    RECT foot={4,h-21,w-4,h};
+    labelAt(dc,screen==SETTINGS?audioStatus:TEXT("Arrows: select   Enter: confirm   Esc: back"),foot,RGB(50,55,65),DT_CENTER);
 }
 static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     switch(msg){
     case WM_CREATE:{
         HDC dc=GetDC(hwnd);memdc=CreateCompatibleDC(dc);ReleaseDC(hwnd,dc);
-        struct Info{BITMAPINFOHEADER header;DWORD masks[3];} bi={};
-        bi.header.biSize=sizeof(BITMAPINFOHEADER);bi.header.biWidth=OW;bi.header.biHeight=-OH;
-        bi.header.biPlanes=1;bi.header.biBitCount=16;bi.header.biCompression=BI_BITFIELDS;
-        bi.masks[0]=0xf800;bi.masks[1]=0x07e0;bi.masks[2]=0x001f;
-        void* ptr=NULL;if(memdc)bitmap=CreateDIBSection(memdc,(BITMAPINFO*)&bi,DIB_RGB_COLORS,&ptr,NULL,0);
-        if(!bitmap||!ptr){MessageBox(hwnd,TEXT("RGB565 bitmap failed"),TEXT("BrainBlox V7"),MB_OK);return -1;}
-        oldbitmap=SelectObject(memdc,bitmap);dib=(uint16_t*)ptr;
-        if(!oldbitmap||oldbitmap==(HGDIOBJ)-1){oldbitmap=NULL;return -1;}
-        loadDemo();if(!loadPlace())loadDemo();setMode(3);layout(hwnd);lastStep=GetTickCount();resetStats();SetTimer(hwnd,1,33,NULL);return 0;
+        if(!memdc)return -1;
+        initPath();readSettings();initAudio();
+        LOGFONT lf={};lf.lfHeight=-27;lf.lfWeight=FW_BOLD;lstrcpy(lf.lfFaceName,TEXT("Tahoma"));titleFont=CreateFontIndirect(&lf);
+        if(!layout(hwnd)){MessageBox(hwnd,TEXT("RGB565 bitmap allocation failed"),TEXT("BrainBlox V8"),MB_OK);return -1;}
+        loadDemo();setScreen(hwnd,TITLE);return 0;
     }
-    case WM_SIZE:layout(hwnd);InvalidateRect(hwnd,NULL,FALSE);return 0;
-    case WM_TIMER:step(GetTickCount());dirty=true;InvalidateRect(hwnd,&viewRect,FALSE);return 0;
+    case WM_SIZE:if(memdc)layout(hwnd);InvalidateRect(hwnd,NULL,FALSE);return 0;
+    case WM_TIMER:if(screen==GAME){step(GetTickCount());dirty=true;InvalidateRect(hwnd,&viewRect,FALSE);}return 0;
     case WM_ERASEBKGND:return 1;
     case WM_PAINT:{
         PAINTSTRUCT ps;HDC dc=BeginPaint(hwnd,&ps);RECT r,hit;GetClientRect(hwnd,&r);
-        int w=r.right,h=r.bottom;
+        if(screen!=GAME){drawMenu(dc,r);EndPaint(hwnd,&ps);return 0;}
+        if(ps.rcPaint.left<viewRect.left||ps.rcPaint.right>viewRect.right||ps.rcPaint.top<viewRect.top||ps.rcPaint.bottom>viewRect.bottom){
+            // Paint only non-game areas, not the scene itself.
+            RECT a={0,24,r.right,viewRect.top},b={0,viewRect.top,viewRect.left,viewRect.bottom};
+            RECT c={viewRect.right,viewRect.top,r.right,viewRect.bottom},d={0,viewRect.bottom,r.right,r.bottom};
+            FillRect(dc,&a,(HBRUSH)GetStockObject(BLACK_BRUSH));FillRect(dc,&b,(HBRUSH)GetStockObject(BLACK_BRUSH));
+            FillRect(dc,&c,(HBRUSH)GetStockObject(BLACK_BRUSH));FillRect(dc,&d,(HBRUSH)GetStockObject(BLACK_BRUSH));
+        }
+        bool statsChanged=false;
         if(IntersectRect(&hit,&ps.rcPaint,&viewRect)&&dib){
             DWORD t0=GetTickCount(),t1=t0,t2=t0;bool rendered=dirty;
             if(dirty){render();t1=GetTickCount();upscale();t2=GetTickCount();dirty=false;}
             BitBlt(dc,viewRect.left,viewRect.top,OW,OH,memdc,0,0,SRCCOPY);
             DWORD t3=GetTickCount();
-            if(rendered){
-                ++frames;rTotal+=t1-t0;uTotal+=t2-t1;bTotal+=t3-t2;
-                DWORD elapsed=t3-interval;
-                if(elapsed>=1000){
-                    fps=(int)(frames*1000/elapsed);rAvg=rTotal/frames;uAvg=uTotal/frames;bAvg=bTotal/frames;
-                    frames=0;rTotal=uTotal=bTotal=0;interval=t3;InvalidateRect(hwnd,&statusRect,FALSE);
-                }
-            }
-        }
-        if(ps.rcPaint.left<viewRect.left||ps.rcPaint.right>viewRect.right||ps.rcPaint.top<viewRect.top||ps.rcPaint.bottom>viewRect.bottom){
-            fill(dc,0,0,w,viewRect.top);fill(dc,0,viewRect.top,viewRect.left,OH);
-            fill(dc,viewRect.right,viewRect.top,w-viewRect.right,OH);
-            fill(dc,0,viewRect.bottom,w,hi(0,statusRect.top-viewRect.bottom));
+            if(rendered){++frames;rTotal+=t1-t0;uTotal+=t2-t1;bTotal+=t3-t2;DWORD elapsed=t3-interval;
+                if(elapsed>=1000){fps=(int)(frames*1000/elapsed);rAvg=rTotal/frames;uAvg=uTotal/frames;bAvg=bTotal/frames;frames=0;rTotal=uTotal=bTotal=0;interval=t3;statsChanged=showFPS;}}
         }
         if(IntersectRect(&hit,&ps.rcPaint,&statusRect)){
-            FillRect(dc,&statusRect,(HBRUSH)GetStockObject(BLACK_BRUSH));
-            SetTextColor(dc,RGB(255,255,255));SetBkMode(dc,TRANSPARENT);
-            TCHAR line[128];wsprintf(line,TEXT("V7 %dx%d | %d FPS | R%d U%d B%d ms"),W,H,fps,rAvg,uAvg,bAvg);
-            RECT row={0,h-48,w,h-24};DrawText(dc,line,-1,&row,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
-            wsprintf(line,TEXT("%s | %s | M: res / T: map"),mapStatus,firstPerson?TEXT("1P"):TEXT("3P"));
-            DrawText(dc,line,-1,&modeRect,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
-            DrawText(dc,TEXT("Exit"),-1,&exitRect,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
+            rectColor(dc,statusRect,RGB(214,218,222));
+            labelAt(dc,TEXT("Menu"),modeRect,RGB(20,30,45),DT_CENTER);labelAt(dc,TEXT("Jump"),exitRect,RGB(20,30,45),DT_CENTER);
+            RECT middle={65,0,r.right-65,24};TCHAR line[100];
+            if(showFPS)wsprintf(line,TEXT("%d FPS | R%d U%d B%d ms"),fps,rAvg,uAvg,bAvg);
+            else lstrcpy(line,TEXT("BrainBlox"));
+            labelAt(dc,line,middle,RGB(20,30,45),DT_CENTER);
         }
-        EndPaint(hwnd,&ps);return 0;
+        EndPaint(hwnd,&ps);if(statsChanged)InvalidateRect(hwnd,&statusRect,FALSE);return 0;
     }
     case WM_KEYDOWN:{
-        if(wp==VK_ESCAPE){DestroyWindow(hwnd);return 0;}
+        if(wp==VK_RETURN||wp==VK_SPACE){if(menuEnterHeld)return 0;menuEnterHeld=true;}
+        if(screen!=GAME){
+            if(wp==VK_ESCAPE||wp==VK_BACK){back(hwnd);return 0;}
+            if(screen==TITLE){if(wp==VK_RETURN||wp==VK_SPACE)activate(hwnd);return 0;}
+            if(wp==VK_UP||wp=='I'||wp=='W')moveSelection(hwnd,-1);
+            else if(wp==VK_DOWN||wp=='K'||wp=='S')moveSelection(hwnd,1);
+            else if(wp==VK_RETURN||wp==VK_SPACE)activate(hwnd);
+            else if(screen==SETTINGS&&(wp==VK_LEFT||wp==VK_RIGHT||wp=='J'||wp=='L'))activate(hwnd,(wp==VK_LEFT||wp=='J')?-1:1);
+            return 0;
+        }
+        if(wp==VK_ESCAPE){setScreen(hwnd,PAUSE);return 0;}
         lastKey=(int)wp;bool first=wp<256&&!keys[wp];if(wp<256)keys[wp]=true;
-        if(first&&wp=='M')switchMode(hwnd);
-        if(first&&wp=='F'){uncapped=!uncapped;KillTimer(hwnd,1);SetTimer(hwnd,1,uncapped?10:33,NULL);resetStats();InvalidateRect(hwnd,&statusRect,FALSE);}
+        if(first&&wp=='M'){setMode((mode+1)%4);saveSettings();resetStats();InvalidateRect(hwnd,NULL,FALSE);}
+        if(first&&wp=='F'){uncapped=!uncapped;KillTimer(hwnd,1);SetTimer(hwnd,1,uncapped?10:33,NULL);saveSettings();resetStats();}
         if(first&&(wp==VK_SPACE||wp==VK_RETURN))jumpPending=true;
         if(first&&wp=='C')firstPerson=!firstPerson;
         if(first&&wp=='R')resetPosition();
-        if(first&&wp=='T'){if(imported){loadDemo();lstrcpy(mapStatus,TEXT("Built-in map"));}else if(!loadPlace())loadDemo();resetStats();InvalidateRect(hwnd,NULL,FALSE);}
+        if(first&&wp=='T'){findMaps();setScreen(hwnd,MAPS);}
+        if(first&&wp=='H'){showFPS=!showFPS;saveSettings();InvalidateRect(hwnd,&statusRect,FALSE);}
         return 0;
     }
-    case WM_KEYUP:if(wp<256)keys[wp]=false;return 0;
-    case WM_KILLFOCUS:memset(keys,0,sizeof(keys));moveRemX=moveRemZ=0;jumpPending=false;return 0;
+    case WM_KEYUP:if(wp==VK_RETURN||wp==VK_SPACE)menuEnterHeld=false;if(wp<256)keys[wp]=false;return 0;
+    case WM_KILLFOCUS:menuEnterHeld=false;memset(keys,0,sizeof(keys));moveRemX=moveRemZ=0;jumpPending=false;return 0;
     case WM_LBUTTONDOWN:{
         SetFocus(hwnd);POINT p={(short)LOWORD(lp),(short)HIWORD(lp)};
-        if(PtInRect(&exitRect,p))DestroyWindow(hwnd);
-        else if(PtInRect(&modeRect,p))switchMode(hwnd);
-        else if(PtInRect(&viewRect,p))jumpPending=true;
+        if(screen==TITLE){activate(hwnd);return 0;}
+        if(screen!=GAME){for(int i=0;i<shownRows;++i)if(PtInRect(&menuRows[i],p)){selection=i+mapScroll;activate(hwnd);break;}return 0;}
+        if(PtInRect(&modeRect,p))setScreen(hwnd,PAUSE);
+        else if(PtInRect(&exitRect,p)||PtInRect(&viewRect,p))jumpPending=true;
         return 0;
     }
     case WM_CLOSE:DestroyWindow(hwnd);return 0;
     case WM_DESTROY:
-        KillTimer(hwnd,1);if(oldbitmap)SelectObject(memdc,oldbitmap);if(bitmap)DeleteObject(bitmap);if(memdc)DeleteDC(memdc);PostQuitMessage(0);return 0;
+        KillTimer(hwnd,1);stopMusic();if(soundLib)FreeLibrary(soundLib);if(titleFont)DeleteObject(titleFont);
+        if(oldbitmap)SelectObject(memdc,oldbitmap);if(bitmap)DeleteObject(bitmap);if(memdc)DeleteDC(memdc);PostQuitMessage(0);return 0;
     }
     return DefWindowProc(hwnd,msg,wp,lp);
 }
 int WINAPI WinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int){
     WNDCLASS wc={};wc.hInstance=instance;wc.lpszClassName=TEXT("BrainBloxCEProbe");wc.lpfnWndProc=proc;wc.hCursor=LoadCursor(NULL,IDC_ARROW);
     if(!RegisterClass(&wc))return 1;
-    HWND hwnd=CreateWindowEx(0,wc.lpszClassName,TEXT("BrainBlox V7"),WS_OVERLAPPED|WS_MAXIMIZE,0,0,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN),NULL,NULL,instance,NULL);
-    if(!hwnd)return 2;ShowWindow(hwnd,SW_SHOW);SetFocus(hwnd);UpdateWindow(hwnd);
+    HWND hwnd=CreateWindowEx(0,wc.lpszClassName,TEXT("BrainBlox V8"),WS_POPUP,0,0,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN),NULL,NULL,instance,NULL);
+    if(!hwnd)return 2;ShowWindow(hwnd,SW_SHOW);SetForegroundWindow(hwnd);SetFocus(hwnd);UpdateWindow(hwnd);
     MSG m={};while(GetMessage(&m,NULL,0,0)>0){TranslateMessage(&m);DispatchMessage(&m);}return (int)m.wParam;
 }
