@@ -21,7 +21,11 @@ jobs:
         run: |
           docker run --rm -v "$GITHUB_WORKSPACE:/project" -w /project debian:bullseye bash -euxo pipefail -c '
             dpkg --add-architecture armel
-            apt-get update
+            # Bullseye armel was removed from the live Debian mirrors in 2025.
+            # Use a signed, dated archive with both amd64 and armel packages.
+            printf "%s\n" "deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20250701T000000Z/ bullseye main" > /etc/apt/sources.list
+            rm -f /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources
+            apt-get -o Acquire::Retries=3 update
             apt-get install -y --no-install-recommends g++-arm-linux-gnueabi binutils-arm-linux-gnueabi file libsdl1.2-dev:armel libgl1-mesa-dev:armel libglu1-mesa-dev:armel
             mkdir -p /tmp/brainblox
             arm-linux-gnueabi-g++ -march=armv5te -mfloat-abi=soft -O2 -std=gnu++11 -Wall -fno-exceptions -DPC_BUILD \
