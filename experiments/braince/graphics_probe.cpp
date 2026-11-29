@@ -1,199 +1,253 @@
-// Independent Sharp Brain CE software-rendering experiment.
-// This is a hardware test, not the OpenBLOX engine.
+// Independent BrainBlox CE V5 walkable software-rendered test scene.
+// No OpenBLOX assets or engine code; standard GDI only.
 #define UNICODE
 #define _UNICODE
 #include <windows.h>
 #include <stdint.h>
 #include <string.h>
 
-static int W=256,H=192;
-static const int MAX_PIXELS=256*192;
-static int mode=0,screenBpp=0;
-static bool rgb565=false;
-static RECT modeRect;
+static const int OW=256,OH=192,NEAR_Z=12;
+static const int widths[]={128,160,192,256},heights[]={96,120,144,192};
+static int mode=0,W=128,H=96;
+static uint16_t pixels[OW*OH];
+static int xmap[OW],ymap[OH];
 static HDC memdc;
-alignas(4) static uint16_t ramPixels[MAX_PIXELS];
-static uint16_t* dibPixels;
-static DWORD renderTotal,copyTotal,blitTotal;
-static int renderAvg,copyAvg,blitAvg;
-static DWORD animationStart;
-static int animationAngle;
-static RECT cubeRect,statusRect;
-static bool dirty=true;
 static HBITMAP bitmap;
 static HGDIOBJ oldbitmap;
-static uint16_t* pixels=ramPixels;
-static int angle=0, tilt=3, lastKey=0, fps=0, frames=0;
-static bool animate=false;
-static DWORD interval;
-static RECT exitRect;
-static const int sintab[32]={0,200,392,569,724,851,946,1004,1024,1004,946,851,724,569,392,200,0,-200,-392,-569,-724,-851,-946,-1004,-1024,-1004,-946,-851,-724,-569,-392,-200};
-struct P {int x,y,z;};
-struct Face {int a,b,c,d,color;};
-static const P cube[8]={{-48,-48,-48},{48,-48,-48},{48,48,-48},{-48,48,-48},{-48,-48,48},{48,-48,48},{48,48,48},{-48,48,48}};
-static const Face faces[6]={{0,1,2,3,0x7c00},{4,7,6,5,0x03e0},{0,4,5,1,0x001f},{3,2,6,7,0x7fe0},{0,3,7,4,0x7c1f},{1,5,6,2,0x03ff}};
+static uint16_t* dib;
+static RECT viewRect,statusRect,modeRect,exitRect;
+static bool dirty=true,uncapped=false,demo=false;
+static bool keys[256];
+static DWORD lastStep,interval,rTotal,uTotal,bTotal;
+static int fps,rAvg,uAvg,bAvg,frames;
+static int camX=0,camZ=-190,yaw=0;
+static const int camY=58;
+static const int sin128[128]={0,50,100,150,200,249,297,345,392,438,483,526,569,610,650,688,724,759,792,822,851,878,903,926,946,964,980,993,1004,1013,1019,1023,1024,1023,1019,1013,1004,993,980,964,946,926,903,878,851,822,792,759,724,688,650,610,569,526,483,438,392,345,297,249,200,150,100,50,0,-50,-100,-150,-200,-249,-297,-345,-392,-438,-483,-526,-569,-610,-650,-688,-724,-759,-792,-822,-851,-878,-903,-926,-946,-964,-980,-993,-1004,-1013,-1019,-1023,-1024,-1023,-1019,-1013,-1004,-993,-980,-964,-946,-926,-903,-878,-851,-822,-792,-759,-724,-688,-650,-610,-569,-526,-483,-438,-392,-345,-297,-249,-200,-150,-100,-50};
 static int lo(int a,int b){return a<b?a:b;}
 static int hi(int a,int b){return a>b?a:b;}
-static int edge(const P& a,const P& b,int x,int y){return (b.x-a.x)*(y-a.y)-(b.y-a.y)*(x-a.x);}
-static void triangle(P a,P b,P c,uint16_t color){
-    int area=edge(a,b,c.x,c.y);
-    if(!area)return;
-    if(area<0){P t=b;b=c;c=t;}
-    int x0=hi(0,lo(a.x,lo(b.x,c.x))),x1=lo(W-1,hi(a.x,hi(b.x,c.x)));
-    int y0=hi(0,lo(a.y,lo(b.y,c.y))),y1=lo(H-1,hi(a.y,hi(b.y,c.y)));
-    for(int y=y0;y<=y1;++y){
-        int e0=edge(a,b,x0,y),e1=edge(b,c,x0,y),e2=edge(c,a,x0,y);
-        uint16_t* dst=pixels+y*W+x0;
-        for(int x=x0;x<=x1;++x,++dst){
-            if(e0>=0&&e1>=0&&e2>=0)*dst=color;
-            e0-=b.y-a.y;e1-=c.y-b.y;e2-=a.y-c.y;
+static int clamp(int a,int l,int h){return hi(l,lo(a,h));}
+static uint16_t rgb(int r,int g,int b){return (uint16_t)(((r>>3)<<11)|((g>>2)<<5)|(b>>3));}
+static uint16_t shade(uint16_t c,int light){
+    return (uint16_t)((((c>>11)*light/256)<<11)|((((c>>5)&63)*light/256)<<5)|((c&31)*light/256));
+}
+struct V {int x,y,z;};
+struct P {int x,y;};
+struct Box {int x0,y0,z0,x1,y1,z1;uint16_t c;};
+static const Box blocks[]={
+    {-95,0,-40,-42,44,15,0xf945},{38,0,5,95,68,65,0x24bf},
+    {-30,0,85,30,22,145,0xffc0},{-30,22,104,30,44,145,0xfcc0},
+    {-30,44,123,30,66,145,0xfaa0},{-150,0,140,-102,112,195,0xd1de},
+    {96,0,150,150,84,205,0x07ef},{-110,0,240,110,18,285,0xbdf7},
+    {-110,18,240,-82,105,285,0x8c71},{82,18,240,110,105,285,0x8c71},
+    {-110,105,240,110,125,285,0xdefb},
+    {-165,0,-110,-135,75,-80,0x07e0},{130,0,-90,163,38,-55,0xf81f}
+};
+static const int NB=sizeof(blocks)/sizeof(blocks[0]);
+struct Poly {P p[5];int n,depth;uint16_t color;};
+static Poly polys[NB*6];
+static int np;
+static int sy,cy;
+static V camera(V p){
+    int dx=p.x-camX,dz=p.z-camZ,dy=p.y-camY;
+    int x=(dx*cy-dz*sy)/1024,z=(dx*sy+dz*cy)/1024;
+    // Fixed downward pitch (~14 degrees).
+    return {x,(dy*993+z*248)/1024,(z*993-dy*248)/1024};
+}
+static V intersectNear(V a,V b){
+    int n=NEAR_Z-a.z,d=b.z-a.z;
+    return {a.x+(b.x-a.x)*n/d,a.y+(b.y-a.y)*n/d,NEAR_Z};
+}
+static bool project(const V* world,uint16_t color,Poly& out){
+    V in[4],clipped[6];int n=0;
+    for(int i=0;i<4;++i)in[i]=camera(world[i]);
+    for(int i=0;i<4;++i){
+        V a=in[(i+3)%4],b=in[i];
+        bool ia=a.z>=NEAR_Z,ib=b.z>=NEAR_Z;
+        if(ia!=ib)clipped[n++]=intersectNear(a,b);
+        if(ib)clipped[n++]=b;
+    }
+    if(n<3||n>5)return false;
+    int focal=W*5/8,depth=0;
+    int minx=100000,maxx=-100000,miny=100000,maxy=-100000;
+    for(int i=0;i<n;++i){
+        V v=clipped[i];
+        P p={W/2+v.x*focal/v.z,H/2-v.y*focal/v.z};
+        out.p[i]=p;depth+=v.z;
+        minx=lo(minx,p.x);maxx=hi(maxx,p.x);miny=lo(miny,p.y);maxy=hi(maxy,p.y);
+    }
+    if(maxx<0||maxy<0||minx>=W||miny>=H)return false;
+    out.n=n;out.depth=depth/n;out.color=color;return true;
+}
+// Scanline polygon fill: the clipped faces are convex. Only a few divisions per row.
+static void drawPoly(const Poly& p){
+    int ymin=H,ymax=-1;
+    for(int i=0;i<p.n;++i){ymin=lo(ymin,p.p[i].y);ymax=hi(ymax,p.p[i].y);}
+    ymin=hi(0,ymin);ymax=lo(H-1,ymax);
+    for(int y=ymin;y<=ymax;++y){
+        int left=100000,right=-100000;
+        for(int i=0;i<p.n;++i){
+            P a=p.p[i],b=p.p[(i+1)%p.n];
+            if(a.y>b.y){P t=a;a=b;b=t;}
+            if(y<a.y||y>=b.y)continue;
+            int x=a.x+(b.x-a.x)*(y-a.y)/(b.y-a.y);
+            left=lo(left,x);right=hi(right,x);
+        }
+        left=hi(0,left);right=lo(W-1,right);
+        if(left<=right){uint16_t* dst=pixels+y*W+left;for(int x=left;x<=right;++x)*dst++=p.color;}
+    }
+}
+static void face(const V* v,uint16_t c){
+    if(np<NB*6&&project(v,c,polys[np]))++np;
+}
+static void addBox(const Box& b){
+    int a=b.x0,d=b.x1,e=b.y0,f=b.y1,g=b.z0,h=b.z1;
+    // Axis-aligned backface culling; camera never enters solid blocks.
+    if(camZ<g){V v[4]={{a,e,g},{d,e,g},{d,f,g},{a,f,g}};face(v,shade(b.c,210));}
+    if(camZ>h){V v[4]={{a,e,h},{d,e,h},{d,f,h},{a,f,h}};face(v,shade(b.c,180));}
+    if(camX<a){V v[4]={{a,e,g},{a,e,h},{a,f,h},{a,f,g}};face(v,shade(b.c,155));}
+    if(camX>d){V v[4]={{d,e,g},{d,e,h},{d,f,h},{d,f,g}};face(v,shade(b.c,185));}
+    if(camY>f){V v[4]={{a,f,g},{d,f,g},{d,f,h},{a,f,h}};face(v,b.c);}
+    if(camY<e){V v[4]={{a,e,g},{d,e,g},{d,e,h},{a,e,h}};face(v,shade(b.c,110));}
+}
+static void render(){
+    sy=sin128[yaw&127];cy=sin128[(yaw+32)&127];
+    uint16_t sky=rgb(135,190,235),ground=rgb(101,156,73);
+    int horizon=clamp(H/2-(W*5/8)*248/993,0,H);
+    for(int i=0;i<W*H;++i)pixels[i]=i<horizon*W?sky:ground;
+    // Checkerboard baseplate, drawn before solid objects.
+    for(int z=-480;z<480;z+=80)for(int x=-480;x<480;x+=80){
+        V v[4]={{x,0,z},{x+80,0,z},{x+80,0,z+80},{x,0,z+80}};
+        Poly p;
+        if(project(v,((x/80+z/80)&1)?rgb(98,151,70):rgb(111,166,80),p))drawPoly(p);
+    }
+    np=0;for(int i=0;i<NB;++i)addBox(blocks[i]);
+    // Painter sorting is sufficient for this prototype, not a general depth buffer.
+    for(int i=1;i<np;++i){Poly p=polys[i];int j=i;while(j&&polys[j-1].depth<p.depth){polys[j]=polys[j-1];--j;}polys[j]=p;}
+    for(int i=0;i<np;++i)drawPoly(polys[i]);
+}
+static void setMode(int m){
+    mode=m;W=widths[m];H=heights[m];
+    for(int x=0;x<OW;++x)xmap[x]=x*W/OW;
+    for(int y=0;y<OH;++y)ymap[y]=y*H/OH;
+    dirty=true;
+}
+static void upscale(){
+    if(W==OW&&H==OH){memcpy(dib,pixels,OW*OH*2);return;}
+    // Nearest-neighbor in RAM/DIB, no GDI scaling. Reuse identical rows.
+    for(int y=0;y<OH;++y){
+        uint16_t* dst=dib+y*OW;
+        if(y&&ymap[y]==ymap[y-1])memcpy(dst,dst-OW,OW*2);
+        else {
+            const uint16_t* src=pixels+ymap[y]*W;
+            if(W*2==OW){for(int x=0;x<W;++x){dst[2*x]=src[x];dst[2*x+1]=src[x];}}
+            else for(int x=0;x<OW;++x)dst[x]=src[xmap[x]];
         }
     }
 }
-static uint16_t nativeColor(uint16_t c){
-    if(!rgb565)return c;
-    return (uint16_t)(((c&0x7fe0)<<1)|((c&0x0200)>>4)|(c&0x001f));
+static bool freeAt(int x,int z){
+    if(x<-390||x>390||z<-390||z>390)return false;
+    for(int i=0;i<NB;++i){const Box& b=blocks[i];
+        if(b.y0<camY&&x>b.x0-10&&x<b.x1+10&&z>b.z0-10&&z<b.z1+10)return false;
+    }return true;
 }
-static void render(){
-    uint16_t bg=nativeColor(0x1084);
-    for(int i=0;i<W*H;++i)pixels[i]=bg;
-    P p[8];int sy=sintab[angle&31],cy=sintab[(angle+8)&31],sx=sintab[tilt&31],cx=sintab[(tilt+8)&31];
-    for(int i=0;i<8;++i){
-        int x=(cube[i].x*cy+cube[i].z*sy)/1024;
-        int z=(cube[i].z*cy-cube[i].x*sy)/1024;
-        int y=(cube[i].y*cx-z*sx)/1024;
-        z=(cube[i].y*sx+z*cx)/1024+200;
-        int focal=W*5/8;
-        p[i]={W/2+x*focal/z,H/2-y*focal/z,z};
-    }
-    int order[6]={0,1,2,3,4,5},depth[6];
-    for(int i=0;i<6;++i){const Face& f=faces[i];depth[i]=p[f.a].z+p[f.b].z+p[f.c].z+p[f.d].z;}
-    for(int i=0;i<6;++i)for(int j=i+1;j<6;++j)if(depth[order[j]]>depth[order[i]]){int t=order[i];order[i]=order[j];order[j]=t;}
-    for(int i=0;i<6;++i){const Face& f=faces[order[i]];triangle(p[f.a],p[f.b],p[f.c],nativeColor((uint16_t)f.color));triangle(p[f.a],p[f.c],p[f.d],nativeColor((uint16_t)f.color));}
+static void step(DWORD now){
+    DWORD dt=now-lastStep;lastStep=now;
+    int dist=hi(1,120*(int)lo((int)dt,80)/1000);
+    if(keys[VK_LEFT]||keys['Q'])yaw=(yaw+127)&127;
+    if(keys[VK_RIGHT]||keys['E']||demo)yaw=(yaw+1)&127;
+    int f=(keys['W']||keys[VK_UP]?1:0)-(keys['S']||keys[VK_DOWN]?1:0);
+    int s=(keys['D']?1:0)-(keys['A']?1:0);
+    int sn=sin128[yaw],cs=sin128[(yaw+32)&127];
+    int dx=(sn*f+cs*s)*dist/1024,dz=(cs*f-sn*s)*dist/1024;
+    if(freeAt(camX+dx,camZ))camX+=dx;
+    if(freeAt(camX,camZ+dz))camZ+=dz;
 }
-// Present the 256x192 DIB directly, without StretchBlt or full-screen copies.
 static void layout(HWND hwnd){
     RECT r;GetClientRect(hwnd,&r);int w=r.right,h=r.bottom;
-    int x=hi(0,(w-W)/2),y=hi(0,(h-48-H)/2);
-    cubeRect={x,y,x+W,y+H};
+    int x=hi(0,(w-OW)/2),y=hi(0,(h-48-OH)/2);
+    viewRect={x,y,x+OW,y+OH};
     statusRect={0,hi(0,h-48),w,h};
-    exitRect={w*3/4,hi(0,h-24),w,h};
     modeRect={0,hi(0,h-24),w*3/4,h};
+    exitRect={w*3/4,hi(0,h-24),w,h};
 }
-// Compare the original RGB555 format with explicit RGB565 and half-size images.
-// A failed format allocation leaves the previous working bitmap selected.
-static bool configureMode(HWND hwnd,int next){
-    int nw=(next>=2?128:256),nh=(next>=2?96:192);
-    bool use565=(next&1)!=0;
-    struct Info { BITMAPINFOHEADER header; DWORD masks[3]; } bi={};
-    bi.header.biSize=sizeof(BITMAPINFOHEADER);bi.header.biWidth=nw;bi.header.biHeight=-nh;
-    bi.header.biPlanes=1;bi.header.biBitCount=16;
-    bi.header.biCompression=use565?BI_BITFIELDS:BI_RGB;
-    bi.masks[0]=0xf800;bi.masks[1]=0x07e0;bi.masks[2]=0x001f;
-    void* ptr=NULL;
-    HBITMAP nextBitmap=CreateDIBSection(memdc,(BITMAPINFO*)&bi,DIB_RGB_COLORS,&ptr,NULL,0);
-    if(!nextBitmap||!ptr){if(nextBitmap)DeleteObject(nextBitmap);return false;}
-    HGDIOBJ previous=SelectObject(memdc,nextBitmap);
-    if(!previous||previous==(HGDIOBJ)-1){DeleteObject(nextBitmap);return false;}
-    if(bitmap)DeleteObject(bitmap);else oldbitmap=previous;
-    bitmap=nextBitmap;dibPixels=(uint16_t*)ptr;
-    W=nw;H=nh;rgb565=use565;mode=next;dirty=true;
-    layout(hwnd);return true;
-}
-static void setAnimation(HWND hwnd,bool on){
-    animate=on;frames=0;fps=0;renderTotal=copyTotal=blitTotal=0;
-    interval=animationStart=GetTickCount();animationAngle=angle;
-    if(on)SetTimer(hwnd,1,10,NULL);else KillTimer(hwnd,1);
-    InvalidateRect(hwnd,&statusRect,FALSE);
-}
-static void nextMode(HWND hwnd){
-    bool wasAnimating=animate;
-    setAnimation(hwnd,false);
-    if(!configureMode(hwnd,(mode+1)%4)){
-        MessageBox(hwnd,TEXT("Bitmap format unavailable; keeping previous mode"),TEXT("BrainBlox V4"),MB_OK);
-    }
-    renderAvg=copyAvg=blitAvg=0;
-    setAnimation(hwnd,wasAnimating);
-    InvalidateRect(hwnd,NULL,FALSE);
+static void resetStats(){
+    interval=lastStep=GetTickCount();frames=fps=rAvg=uAvg=bAvg=0;
+    rTotal=uTotal=bTotal=0;
 }
 static void fill(HDC dc,int x,int y,int w,int h){
     if(w<=0||h<=0)return;
     RECT r={x,y,x+w,y+h};FillRect(dc,&r,(HBRUSH)GetStockObject(BLACK_BRUSH));
 }
+static void switchMode(HWND hwnd){
+    setMode((mode+1)%4);resetStats();InvalidateRect(hwnd,NULL,FALSE);
+}
 static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     switch(msg){
     case WM_CREATE:{
-        HDC dc=GetDC(hwnd);screenBpp=GetDeviceCaps(dc,BITSPIXEL)*GetDeviceCaps(dc,PLANES);
-        memdc=CreateCompatibleDC(dc);ReleaseDC(hwnd,dc);
-        if(!memdc||!configureMode(hwnd,0)){
-            MessageBox(hwnd,TEXT("16-bit DIB allocation failed"),TEXT("BrainBlox CE"),MB_OK);return -1;
-        }
-        interval=GetTickCount();layout(hwnd);return 0;
+        HDC dc=GetDC(hwnd);memdc=CreateCompatibleDC(dc);ReleaseDC(hwnd,dc);
+        struct Info{BITMAPINFOHEADER header;DWORD masks[3];} bi={};
+        bi.header.biSize=sizeof(BITMAPINFOHEADER);bi.header.biWidth=OW;bi.header.biHeight=-OH;
+        bi.header.biPlanes=1;bi.header.biBitCount=16;bi.header.biCompression=BI_BITFIELDS;
+        bi.masks[0]=0xf800;bi.masks[1]=0x07e0;bi.masks[2]=0x001f;
+        void* ptr=NULL;if(memdc)bitmap=CreateDIBSection(memdc,(BITMAPINFO*)&bi,DIB_RGB_COLORS,&ptr,NULL,0);
+        if(!bitmap||!ptr){MessageBox(hwnd,TEXT("RGB565 bitmap failed"),TEXT("BrainBlox V5"),MB_OK);return -1;}
+        oldbitmap=SelectObject(memdc,bitmap);dib=(uint16_t*)ptr;
+        if(!oldbitmap||oldbitmap==(HGDIOBJ)-1){oldbitmap=NULL;return -1;}
+        setMode(0);layout(hwnd);resetStats();SetTimer(hwnd,1,33,NULL);return 0;
     }
     case WM_SIZE:layout(hwnd);InvalidateRect(hwnd,NULL,FALSE);return 0;
-    case WM_TIMER:if(animate){
-        angle=(animationAngle+(GetTickCount()-animationStart)/100)&31;
-        dirty=true;InvalidateRect(hwnd,&cubeRect,FALSE);
-    }return 0;
+    case WM_TIMER:step(GetTickCount());dirty=true;InvalidateRect(hwnd,&viewRect,FALSE);return 0;
     case WM_ERASEBKGND:return 1;
     case WM_PAINT:{
         PAINTSTRUCT ps;HDC dc=BeginPaint(hwnd,&ps);RECT r,hit;GetClientRect(hwnd,&r);
         int w=r.right,h=r.bottom;
-        // Clear only the area outside the image. Never blank the cube before presenting it.
-        if(IntersectRect(&hit,&ps.rcPaint,&cubeRect)&&dibPixels){
-            DWORD t0=GetTickCount(),t1=t0,t2=t0;
-            bool rendered=dirty;
-            if(dirty){
-                render();t1=GetTickCount();
-                memcpy(dibPixels,ramPixels,W*H*sizeof(uint16_t));t2=GetTickCount();
-                dirty=false;
-            }
-            BitBlt(dc,cubeRect.left,cubeRect.top,W,H,memdc,0,0,SRCCOPY);
+        if(IntersectRect(&hit,&ps.rcPaint,&viewRect)&&dib){
+            DWORD t0=GetTickCount(),t1=t0,t2=t0;bool rendered=dirty;
+            if(dirty){render();t1=GetTickCount();upscale();t2=GetTickCount();dirty=false;}
+            BitBlt(dc,viewRect.left,viewRect.top,OW,OH,memdc,0,0,SRCCOPY);
             DWORD t3=GetTickCount();
-            if(animate&&rendered){
-                ++frames;renderTotal+=t1-t0;copyTotal+=t2-t1;blitTotal+=t3-t2;
+            if(rendered){
+                ++frames;rTotal+=t1-t0;uTotal+=t2-t1;bTotal+=t3-t2;
                 DWORD elapsed=t3-interval;
                 if(elapsed>=1000){
-                    fps=(int)(frames*1000/elapsed);
-                    renderAvg=(int)(renderTotal/frames);copyAvg=(int)(copyTotal/frames);blitAvg=(int)(blitTotal/frames);
-                    frames=0;renderTotal=copyTotal=blitTotal=0;interval=t3;
-                    InvalidateRect(hwnd,&statusRect,FALSE);
+                    fps=(int)(frames*1000/elapsed);rAvg=rTotal/frames;uAvg=uTotal/frames;bAvg=bTotal/frames;
+                    frames=0;rTotal=uTotal=bTotal=0;interval=t3;InvalidateRect(hwnd,&statusRect,FALSE);
                 }
             }
         }
-        if(ps.rcPaint.left<cubeRect.left||ps.rcPaint.right>cubeRect.right||ps.rcPaint.top<cubeRect.top||ps.rcPaint.bottom>cubeRect.bottom){
-            fill(dc,0,0,w,cubeRect.top);
-            fill(dc,0,cubeRect.top,cubeRect.left,H);
-            fill(dc,cubeRect.right,cubeRect.top,w-cubeRect.right,H);
-            fill(dc,0,cubeRect.bottom,w,hi(0,statusRect.top-cubeRect.bottom));
+        if(ps.rcPaint.left<viewRect.left||ps.rcPaint.right>viewRect.right||ps.rcPaint.top<viewRect.top||ps.rcPaint.bottom>viewRect.bottom){
+            fill(dc,0,0,w,viewRect.top);fill(dc,0,viewRect.top,viewRect.left,OH);
+            fill(dc,viewRect.right,viewRect.top,w-viewRect.right,OH);
+            fill(dc,0,viewRect.bottom,w,hi(0,statusRect.top-viewRect.bottom));
         }
         if(IntersectRect(&hit,&ps.rcPaint,&statusRect)){
             FillRect(dc,&statusRect,(HBRUSH)GetStockObject(BLACK_BRUSH));
             SetTextColor(dc,RGB(255,255,255));SetBkMode(dc,TRANSPARENT);
-            TCHAR line[128];
-            wsprintf(line,TEXT("V4 %dx%d %s | %d FPS | R%d C%d B%d ms"),W,H,rgb565?TEXT("565"):TEXT("555"),fps,renderAvg,copyAvg,blitAvg);
-            RECT status={0,h-48,w,h-24};DrawText(dc,line,-1,&status,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
-            TCHAR help[100];wsprintf(help,TEXT("Mode (M) | Space: %s | LCD %d bpp"),animate?TEXT("pause"):TEXT("play"),screenBpp);
-            DrawText(dc,help,-1,&modeRect,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
+            TCHAR line[128];wsprintf(line,TEXT("V5 %dx%d | %d FPS | R%d U%d B%d ms"),W,H,fps,rAvg,uAvg,bAvg);
+            RECT row={0,h-48,w,h-24};DrawText(dc,line,-1,&row,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
+            wsprintf(line,TEXT("M: res | F: %s | WASD/arrows"),uncapped?TEXT("fast"):TEXT("30"));
+            DrawText(dc,line,-1,&modeRect,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
             DrawText(dc,TEXT("Exit"),-1,&exitRect,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
         }
         EndPaint(hwnd,&ps);return 0;
     }
-    case WM_KEYDOWN:
-        lastKey=(int)wp;
+    case WM_KEYDOWN:{
         if(wp==VK_ESCAPE){DestroyWindow(hwnd);return 0;}
-        if(wp=='M'){nextMode(hwnd);return 0;}
-        if(wp==VK_LEFT){setAnimation(hwnd,false);angle=(angle+31)&31;}
-        if(wp==VK_RIGHT){setAnimation(hwnd,false);angle=(angle+1)&31;}
-        if(wp==VK_UP)tilt=(tilt+1)&31;
-        if(wp==VK_DOWN)tilt=(tilt+31)&31;
-        if(wp==VK_SPACE)setAnimation(hwnd,!animate);
-        InvalidateRect(hwnd,NULL,FALSE);return 0;
+        bool first=wp<256&&!keys[wp];if(wp<256)keys[wp]=true;
+        if(first&&wp=='M')switchMode(hwnd);
+        if(first&&wp=='F'){uncapped=!uncapped;KillTimer(hwnd,1);SetTimer(hwnd,1,uncapped?10:33,NULL);resetStats();InvalidateRect(hwnd,&statusRect,FALSE);}
+        if(first&&wp==VK_SPACE)demo=!demo;
+        if(first&&wp=='R'){camX=0;camZ=-190;yaw=0;demo=false;}
+        return 0;
+    }
+    case WM_KEYUP:if(wp<256)keys[wp]=false;return 0;
+    case WM_KILLFOCUS:memset(keys,0,sizeof(keys));return 0;
     case WM_LBUTTONDOWN:{
-        int x=(short)LOWORD(lp),y=(short)HIWORD(lp);
-        if(x>=exitRect.left&&x<exitRect.right&&y>=exitRect.top&&y<exitRect.bottom)DestroyWindow(hwnd);
-        else if(x>=modeRect.left&&x<modeRect.right&&y>=modeRect.top&&y<modeRect.bottom)nextMode(hwnd);
-        else setAnimation(hwnd,!animate);return 0;
+        SetFocus(hwnd);POINT p={(short)LOWORD(lp),(short)HIWORD(lp)};
+        if(PtInRect(&exitRect,p))DestroyWindow(hwnd);
+        else if(PtInRect(&modeRect,p))switchMode(hwnd);
+        else if(PtInRect(&viewRect,p))demo=!demo;
+        return 0;
     }
     case WM_CLOSE:DestroyWindow(hwnd);return 0;
     case WM_DESTROY:
@@ -204,9 +258,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
 int WINAPI WinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int){
     WNDCLASS wc={};wc.hInstance=instance;wc.lpszClassName=TEXT("BrainBloxCEProbe");wc.lpfnWndProc=proc;wc.hCursor=LoadCursor(NULL,IDC_ARROW);
     if(!RegisterClass(&wc))return 1;
-    HWND hwnd=CreateWindowEx(0,wc.lpszClassName,TEXT("BrainBlox CE test"),WS_OVERLAPPED|WS_MAXIMIZE,0,0,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN),NULL,NULL,instance,NULL);
-    if(!hwnd)return 2;
-    ShowWindow(hwnd,SW_SHOW);UpdateWindow(hwnd);
-    MSG m={};while(GetMessage(&m,NULL,0,0)>0){TranslateMessage(&m);DispatchMessage(&m);}
-    return (int)m.wParam;
+    HWND hwnd=CreateWindowEx(0,wc.lpszClassName,TEXT("BrainBlox V5"),WS_OVERLAPPED|WS_MAXIMIZE,0,0,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN),NULL,NULL,instance,NULL);
+    if(!hwnd)return 2;ShowWindow(hwnd,SW_SHOW);SetFocus(hwnd);UpdateWindow(hwnd);
+    MSG m={};while(GetMessage(&m,NULL,0,0)>0){TranslateMessage(&m);DispatchMessage(&m);}return (int)m.wParam;
 }
