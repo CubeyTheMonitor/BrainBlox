@@ -61,10 +61,14 @@ jobs:
             test -e "/opt/armel-root/usr/lib/arm-linux-gnueabi/$lib"
             ln -s "/opt/armel-root/usr/lib/arm-linux-gnueabi/$lib" "/tmp/brainblox/link/$lib"
           done
+          # Include private shared-library directories (notably pulseaudio).
+          # This affects link-time resolution only, not the device runtime path.
+          linkdirs=$(find /opt/armel-root/usr/lib/arm-linux-gnueabi /opt/armel-root/lib/arm-linux-gnueabi -name '*.so*' -printf '%h\n' | sort -u | paste -sd: -)
+          find /opt/armel-root -name 'libpulsecommon-*.so' -print
           arm-linux-gnueabi-g++ -march=armv5te -mfloat-abi=soft -O2 -std=gnu++11 -Wall -fno-exceptions -DPC_BUILD \
             -idirafter /opt/armel-root/usr/include -idirafter /opt/armel-root/usr/include/arm-linux-gnueabi \
             -L/tmp/brainblox/link \
-            -Wl,-rpath-link,/opt/armel-root/usr/lib/arm-linux-gnueabi:/opt/armel-root/lib/arm-linux-gnueabi \
+            -Wl,-rpath-link,"$linkdirs" \
             C_Engine/main.cpp -o /tmp/brainblox/BrainBlox -lSDL -lGL -lGLU
           file /tmp/brainblox/BrainBlox
           arm-linux-gnueabi-readelf -h -A -d /tmp/brainblox/BrainBlox
