@@ -1,4 +1,4 @@
-// Independent BrainBlox CE V5 walkable software-rendered test scene.
+// Independent BrainBlox CE V7 player and camera prototype.
 // No OpenBLOX assets or engine code; standard GDI only.
 #define UNICODE
 #define _UNICODE
@@ -19,7 +19,7 @@ static HBITMAP bitmap;
 static HGDIOBJ oldbitmap;
 static uint16_t* dib;
 static RECT viewRect,statusRect,modeRect,exitRect;
-static bool dirty=true,uncapped=false,demo=false;
+static bool dirty=true,uncapped=false,firstPerson=false,jumpPending=false,grounded=false;
 static bool keys[256];
 static DWORD lastStep,interval,rTotal,uTotal,bTotal;
 static DWORD simAccum;
@@ -28,6 +28,10 @@ static const DWORD SIM_MS=33;
 static int fps,rAvg,uAvg,bAvg,frames;
 static int camX=0,camZ=-190,yaw=0;
 static int camY=58,spawnX=0,spawnY=58,spawnZ=-190;
+static int playerX=0,playerY=0,playerZ=-190,playerYaw=0,pitch=10,verticalSpeed=0,walkPhase=0;
+static bool walking=false;
+static const int PLAYER_H=48,PLAYER_R=10;
+static const int CAMERA_DIST=128;
 static bool imported=false;
 static int skipped=0,approxRot=0;
 static const int MAX_BOXES=512;
@@ -55,7 +59,7 @@ static Box blocks[MAX_BOXES];
 static int NB=0;
 static TCHAR mapStatus[100]=TEXT("Built-in map");
 struct Poly {P p[5];int n,depth;uint16_t color;};
-static Poly polys[MAX_BOXES*6];
+static Poly polys[(MAX_BOXES+6)*6];
 // Bounded, read-only XML place importer. No scripts or external entities.
 struct PartData {
     int depth;bool workspace,part,spawn,hasPos,hasSize;
@@ -176,7 +180,7 @@ static bool parsePlace(const char* xml){
         else {spawnX=blocks[0].x0-40;spawnZ=blocks[0].z0-100;spawnY=blocks[0].y0+58;}
     }return true;
 }
-static void resetPosition(){camX=spawnX;camY=spawnY;camZ=spawnZ;yaw=0;moveRemX=moveRemZ=0;}
+static void resetPosition(){playerX=spawnX;playerY=spawnY-58;playerZ=spawnZ;playerYaw=yaw=0;pitch=10;verticalSpeed=0;grounded=false;jumpPending=false;walking=false;walkPhase=0;moveRemX=moveRemZ=0;}
 static void loadDemo(){
     NB=sizeof(demoBlocks)/sizeof(demoBlocks[0]);memcpy(blocks,demoBlocks,sizeof(demoBlocks));
     imported=false;spawnX=0;spawnY=58;spawnZ=-190;resetPosition();
@@ -203,12 +207,11 @@ static bool loadPlace(){
     wsprintf(mapStatus,TEXT("XML %d parts | %d skipped | %d rotated"),NB,skipped,approxRot);return true;
 }
 static int np;
-static int sy,cy;
+static int sy,cy,spitch,cpitch;
 static V camera(V p){
     int dx=p.x-camX,dz=p.z-camZ,dy=p.y-camY;
     int x=(dx*cy-dz*sy)/1024,z=(dx*sy+dz*cy)/1024;
-    // Fixed downward pitch (~14 degrees).
-    return {x,(dy*993+z*248)/1024,(z*993-dy*248)/1024};
+    return {x,(dy*cpitch+z*spitch)/1024,(z*cpitch-dy*spitch)/1024};
 }
 static V intersectNear(V a,V b){
     int n=NEAR_Z-a.z,d=b.z-a.z;
@@ -254,7 +257,7 @@ static void drawPoly(const Poly& p){
     }
 }
 static void face(const V* v,uint16_t c){
-    if(np<NB*6&&project(v,c,polys[np]))++np;
+    if(np<(MAX_BOXES+6)*6&&project(v,c,polys[np]))++np;
 }
 static void addBox(const Box& b){
     int a=b.x0,d=b.x1,e=b.y0,f=b.y1,g=b.z0,h=b.z1;
@@ -266,10 +269,63 @@ static void addBox(const Box& b){
     if(camY>f){V v[4]={{a,f,g},{d,f,g},{d,f,h},{a,f,h}};face(v,b.c);}
     if(camY<e){V v[4]={{a,e,g},{d,e,g},{d,e,h},{a,e,h}};face(v,shade(b.c,110));}
 }
-static void render(){
+// Camera follows the player; pull it in when a wall is behind the avatar.
+static bool cameraBlocked(int x,int y,int z){
+    if(!imported&&y<3)return true;
+    for(int i=0;i<NB;++i){const Box& b=blocks[i];
+        if(x>b.x0-3&&x<b.x1+3&&y>b.y0-3&&y<b.y1+3&&z>b.z0-3&&z<b.z1+3)return true;
+    }return false;
+}
+static bool drawAvatar;
+static void updateCamera(){
     sy=sin128[yaw&127];cy=sin128[(yaw+32)&127];
+    spitch=sin128[pitch&127];cpitch=sin128[(pitch+32)&127];
+    int targetY=playerY+36;
+    if(firstPerson){camX=playerX;camY=playerY+42;camZ=playerZ;drawAvatar=false;return;}
+    int dist=CAMERA_DIST;
+    for(int d=8;d<=CAMERA_DIST;d+=8){
+        int horizontal=d*cpitch/1024;
+        if(cameraBlocked(playerX-horizontal*sy/1024,targetY+d*spitch/1024,playerZ-horizontal*cy/1024)){dist=d-8;break;}
+    }
+    if(dist<35){camX=playerX;camY=playerY+42;camZ=playerZ;drawAvatar=false;return;}
+    int horizontal=dist*cpitch/1024;
+    camX=playerX-horizontal*sy/1024;camZ=playerZ-horizontal*cy/1024;
+    camY=targetY+dist*spitch/1024;drawAvatar=true;
+}
+static void avatarBox(int x0,int y0,int z0,int x1,int y1,int z1,int pivotY,int swing,uint16_t color){
+    V v[8]={{x0,y0,z0},{x1,y0,z0},{x1,y1,z0},{x0,y1,z0},{x0,y0,z1},{x1,y0,z1},{x1,y1,z1},{x0,y1,z1}};
+    int sn=sin128[playerYaw&127],cs=sin128[(playerYaw+32)&127];
+    int ss=sin128[swing&127],cc=sin128[(swing+32)&127];
+    for(int i=0;i<8;++i){
+        int x=v[i].x,y=v[i].y-pivotY,z=v[i].z;
+        int yy=(y*cc-z*ss)/1024+pivotY,zz=(y*ss+z*cc)/1024;
+        v[i]={playerX+(x*cs+zz*sn)/1024,playerY+yy,playerZ+(zz*cs-x*sn)/1024};
+    }
+    static const int ids[6][4]={{0,3,2,1},{4,5,6,7},{0,4,7,3},{1,2,6,5},{0,1,5,4},{3,7,6,2}};
+    static const int lights[6]={210,180,155,185,110,256};
+    for(int f=0;f<6;++f){
+        V q[4];for(int j=0;j<4;++j)q[j]=v[ids[f][j]];
+        V a={q[1].x-q[0].x,q[1].y-q[0].y,q[1].z-q[0].z};
+        V b={q[2].x-q[0].x,q[2].y-q[0].y,q[2].z-q[0].z};
+        int nx=a.y*b.z-a.z*b.y,ny=a.z*b.x-a.x*b.z,nz=a.x*b.y-a.y*b.x;
+        if(nx*(camX-q[0].x)+ny*(camY-q[0].y)+nz*(camZ-q[0].z)>0)face(q,shade(color,lights[f]));
+    }
+}
+static void addAvatar(){
+    int swing=walking?sin128[walkPhase&127]*10/1024:0;
+    if(!grounded)swing=0;
+    uint16_t skin=rgb(245,205,48),shirt=rgb(13,105,172),pants=rgb(164,189,71);
+    avatarBox(-7,0,-5,0,18,5,18,swing,pants);
+    avatarBox(0,0,-5,7,18,5,18,-swing,pants);
+    avatarBox(-8,18,-5,8,36,5,36,0,shirt);
+    avatarBox(-15,18,-4,-8,36,4,36,-swing,skin);
+    avatarBox(8,18,-4,15,36,4,36,swing,skin);
+    avatarBox(-6,36,-6,6,48,6,36,0,skin);
+}
+static void render(){
+    updateCamera();
     uint16_t sky=rgb(135,190,235),ground=rgb(101,156,73);
-    int horizon=clamp(H/2-(W*5/8)*248/993,0,H);
+    int horizon=clamp(H/2-(W*5/8)*spitch/cpitch,0,H);
     for(int i=0;i<W*H;++i)pixels[i]=(imported||i<horizon*W)?sky:ground;
     // Checkerboard baseplate, drawn before solid objects.
     if(!imported)for(int z=-480;z<480;z+=80)for(int x=-480;x<480;x+=80){
@@ -278,6 +334,7 @@ static void render(){
         if(project(v,((x/80+z/80)&1)?rgb(98,151,70):rgb(111,166,80),p))drawPoly(p);
     }
     np=0;for(int i=0;i<NB;++i)addBox(blocks[i]);
+    if(drawAvatar)addAvatar();
     // Painter sorting is sufficient for this prototype, not a general depth buffer.
     for(int i=1;i<np;++i){Poly p=polys[i];int j=i;while(j&&polys[j-1].depth<p.depth){polys[j]=polys[j-1];--j;}polys[j]=p;}
     for(int i=0;i<np;++i)drawPoly(polys[i]);
@@ -301,29 +358,63 @@ static void upscale(){
         }
     }
 }
-static bool freeAt(int x,int z){
-    if(imported){if(x<spawnX-3000||x>spawnX+3000||z<spawnZ-3000||z>spawnZ+3000)return false;}
-    else if(x<-390||x>390||z<-390||z>390)return false;
+static bool overlaps(const Box& b,int x,int z){
+    return x+PLAYER_R>b.x0&&x-PLAYER_R<b.x1&&z+PLAYER_R>b.z0&&z-PLAYER_R<b.z1;
+}
+static bool freeAt(int x,int y,int z){
+    if(imported&&(x<spawnX-3000||x>spawnX+3000||z<spawnZ-3000||z>spawnZ+3000))return false;
     for(int i=0;i<NB;++i){const Box& b=blocks[i];
-        if(b.y0<camY&&b.y1>camY-54&&x>b.x0-10&&x<b.x1+10&&z>b.z0-10&&z<b.z1+10)return false;
+        if(b.y0<y+PLAYER_H&&b.y1>y&&overlaps(b,x,z))return false;
     }return true;
 }
-// Fixed simulation step independent of rendering frequency.
-// Keep fractional movement so short ticks and diagonal angles cannot erase walking.
+static void verticalStep(){
+    if(jumpPending&&grounded){verticalSpeed=10;grounded=false;}
+    jumpPending=false;
+    int oldY=playerY;
+    int next=oldY+verticalSpeed;
+    if(verticalSpeed<=0){
+        int floor=-100000;
+        if(!imported&&playerX>-480&&playerX<480&&playerZ>-480&&playerZ<480&&oldY>=0&&next<=0)floor=0;
+        for(int i=0;i<NB;++i){const Box& b=blocks[i];
+            if(overlaps(b,playerX,playerZ)&&oldY>=b.y1&&next<=b.y1)floor=hi(floor,b.y1);
+        }
+        if(floor!=-100000){playerY=floor;verticalSpeed=0;grounded=true;}
+        else {playerY=next;verticalSpeed=hi(-24,verticalSpeed-1);grounded=false;}
+    }else{
+        int ceiling=100000;
+        for(int i=0;i<NB;++i){const Box& b=blocks[i];
+            if(overlaps(b,playerX,playerZ)&&oldY+PLAYER_H<=b.y0&&next+PLAYER_H>=b.y0)ceiling=lo(ceiling,b.y0-PLAYER_H);
+        }
+        if(ceiling!=100000){playerY=ceiling;verticalSpeed=0;}
+        else {playerY=next;--verticalSpeed;}
+        grounded=false;
+    }
+    if(playerY<spawnY-1200)resetPosition();
+}
 static void simulate(){
-    if(keys[VK_LEFT]||keys['Q'])yaw=(yaw+127)&127;
-    if(keys[VK_RIGHT]||keys['E']||demo)yaw=(yaw+1)&127;
-    int f=(keys['W']||keys[VK_UP]?1:0)-(keys['S']||keys[VK_DOWN]?1:0);
+    if(keys[VK_LEFT]||keys['J']||keys['Q'])yaw=(yaw+127)&127;
+    if(keys[VK_RIGHT]||keys['L']||keys['E'])yaw=(yaw+1)&127;
+    if(keys[VK_UP]||keys['I'])pitch=hi(-8,pitch-1);
+    if(keys[VK_DOWN]||keys['K'])pitch=lo(22,pitch+1);
+    int f=(keys['W']?1:0)-(keys['S']?1:0);
     int s=(keys['D']?1:0)-(keys['A']?1:0);
-    if(!f&&!s){moveRemX=moveRemZ=0;return;}
-    int sn=sin128[yaw],cs=sin128[(yaw+32)&127];
-    int dist=f&&s?724:1024; // normalize diagonal movement, Q10
-    int vx=(sn*f+cs*s)*4*dist/1024+moveRemX;
-    int vz=(cs*f-sn*s)*4*dist/1024+moveRemZ;
-    int dx=vx/1024,dz=vz/1024;
-    moveRemX=vx-dx*1024;moveRemZ=vz-dz*1024;
-    if(freeAt(camX+dx,camZ))camX+=dx;else moveRemX=0;
-    if(freeAt(camX,camZ+dz))camZ+=dz;else moveRemZ=0;
+    int oldX=playerX,oldZ=playerZ;
+    if(f||s){
+        int sn=sin128[yaw],cs=sin128[(yaw+32)&127];
+        int dist=f&&s?724:1024;
+        int vx=(sn*f+cs*s)*4*dist/1024+moveRemX;
+        int vz=(cs*f-sn*s)*4*dist/1024+moveRemZ;
+        int dx=vx/1024,dz=vz/1024;
+        moveRemX=vx-dx*1024;moveRemZ=vz-dz*1024;
+        if(freeAt(playerX+dx,playerY,playerZ))playerX+=dx;else moveRemX=0;
+        if(freeAt(playerX,playerY,playerZ+dz))playerZ+=dz;else moveRemZ=0;
+        int direction=f>0?(s>0?16:s<0?-16:0):f<0?(s>0?48:s<0?-48:64):(s>0?32:-32);
+        playerYaw=(yaw+direction)&127;
+    }else moveRemX=moveRemZ=0;
+    walking=playerX!=oldX||playerZ!=oldZ;
+    if(walking)walkPhase=(walkPhase+8)&127;
+    else walkPhase=0;
+    verticalStep();
 }
 static void step(DWORD now){
     DWORD elapsed=now-lastStep;lastStep=now;
@@ -358,7 +449,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         bi.header.biPlanes=1;bi.header.biBitCount=16;bi.header.biCompression=BI_BITFIELDS;
         bi.masks[0]=0xf800;bi.masks[1]=0x07e0;bi.masks[2]=0x001f;
         void* ptr=NULL;if(memdc)bitmap=CreateDIBSection(memdc,(BITMAPINFO*)&bi,DIB_RGB_COLORS,&ptr,NULL,0);
-        if(!bitmap||!ptr){MessageBox(hwnd,TEXT("RGB565 bitmap failed"),TEXT("BrainBlox V6"),MB_OK);return -1;}
+        if(!bitmap||!ptr){MessageBox(hwnd,TEXT("RGB565 bitmap failed"),TEXT("BrainBlox V7"),MB_OK);return -1;}
         oldbitmap=SelectObject(memdc,bitmap);dib=(uint16_t*)ptr;
         if(!oldbitmap||oldbitmap==(HGDIOBJ)-1){oldbitmap=NULL;return -1;}
         loadDemo();if(!loadPlace())loadDemo();setMode(3);layout(hwnd);lastStep=GetTickCount();resetStats();SetTimer(hwnd,1,33,NULL);return 0;
@@ -391,9 +482,9 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         if(IntersectRect(&hit,&ps.rcPaint,&statusRect)){
             FillRect(dc,&statusRect,(HBRUSH)GetStockObject(BLACK_BRUSH));
             SetTextColor(dc,RGB(255,255,255));SetBkMode(dc,TRANSPARENT);
-            TCHAR line[128];wsprintf(line,TEXT("V5.1 %dx%d | %d FPS | R%d U%d B%d ms"),W,H,fps,rAvg,uAvg,bAvg);
+            TCHAR line[128];wsprintf(line,TEXT("V7 %dx%d | %d FPS | R%d U%d B%d ms"),W,H,fps,rAvg,uAvg,bAvg);
             RECT row={0,h-48,w,h-24};DrawText(dc,line,-1,&row,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
-            wsprintf(line,TEXT("%s | M: res / L: map"),mapStatus);
+            wsprintf(line,TEXT("%s | %s | M: res / T: map"),mapStatus,firstPerson?TEXT("1P"):TEXT("3P"));
             DrawText(dc,line,-1,&modeRect,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
             DrawText(dc,TEXT("Exit"),-1,&exitRect,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
         }
@@ -404,18 +495,19 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         lastKey=(int)wp;bool first=wp<256&&!keys[wp];if(wp<256)keys[wp]=true;
         if(first&&wp=='M')switchMode(hwnd);
         if(first&&wp=='F'){uncapped=!uncapped;KillTimer(hwnd,1);SetTimer(hwnd,1,uncapped?10:33,NULL);resetStats();InvalidateRect(hwnd,&statusRect,FALSE);}
-        if(first&&wp==VK_SPACE)demo=!demo;
-        if(first&&wp=='R'){resetPosition();demo=false;}
-        if(first&&wp=='L'){if(imported){loadDemo();lstrcpy(mapStatus,TEXT("Built-in map"));}else if(!loadPlace())loadDemo();resetStats();InvalidateRect(hwnd,NULL,FALSE);}
+        if(first&&wp==VK_SPACE)jumpPending=true;
+        if(first&&wp=='C')firstPerson=!firstPerson;
+        if(first&&wp=='R')resetPosition();
+        if(first&&wp=='T'){if(imported){loadDemo();lstrcpy(mapStatus,TEXT("Built-in map"));}else if(!loadPlace())loadDemo();resetStats();InvalidateRect(hwnd,NULL,FALSE);}
         return 0;
     }
     case WM_KEYUP:if(wp<256)keys[wp]=false;return 0;
-    case WM_KILLFOCUS:memset(keys,0,sizeof(keys));moveRemX=moveRemZ=0;return 0;
+    case WM_KILLFOCUS:memset(keys,0,sizeof(keys));moveRemX=moveRemZ=0;jumpPending=false;return 0;
     case WM_LBUTTONDOWN:{
         SetFocus(hwnd);POINT p={(short)LOWORD(lp),(short)HIWORD(lp)};
         if(PtInRect(&exitRect,p))DestroyWindow(hwnd);
         else if(PtInRect(&modeRect,p))switchMode(hwnd);
-        else if(PtInRect(&viewRect,p))demo=!demo;
+        else if(PtInRect(&viewRect,p))jumpPending=true;
         return 0;
     }
     case WM_CLOSE:DestroyWindow(hwnd);return 0;
@@ -427,7 +519,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
 int WINAPI WinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int){
     WNDCLASS wc={};wc.hInstance=instance;wc.lpszClassName=TEXT("BrainBloxCEProbe");wc.lpfnWndProc=proc;wc.hCursor=LoadCursor(NULL,IDC_ARROW);
     if(!RegisterClass(&wc))return 1;
-    HWND hwnd=CreateWindowEx(0,wc.lpszClassName,TEXT("BrainBlox V5"),WS_OVERLAPPED|WS_MAXIMIZE,0,0,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN),NULL,NULL,instance,NULL);
+    HWND hwnd=CreateWindowEx(0,wc.lpszClassName,TEXT("BrainBlox V7"),WS_OVERLAPPED|WS_MAXIMIZE,0,0,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN),NULL,NULL,instance,NULL);
     if(!hwnd)return 2;ShowWindow(hwnd,SW_SHOW);SetFocus(hwnd);UpdateWindow(hwnd);
     MSG m={};while(GetMessage(&m,NULL,0,0)>0){TranslateMessage(&m);DispatchMessage(&m);}return (int)m.wParam;
 }
