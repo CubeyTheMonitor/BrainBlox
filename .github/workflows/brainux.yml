@@ -1,0 +1,33 @@
+name: BrainBlox ARMv5 baseline
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [Complete-Rework]
+    paths:
+      - '.github/workflows/brainux.yml'
+      - 'C_Engine/**'
+
+permissions:
+  contents: read
+
+jobs:
+  brainux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cross-compile ARMv5TE Linux baseline
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/project" -w /project debian:bullseye bash -euxo pipefail -c '
+            dpkg --add-architecture armel
+            apt-get update
+            apt-get install -y --no-install-recommends g++-arm-linux-gnueabi binutils-arm-linux-gnueabi file libsdl1.2-dev:armel libgl1-mesa-dev:armel libglu1-mesa-dev:armel
+            mkdir -p /tmp/brainblox
+            arm-linux-gnueabi-g++ -march=armv5te -mfloat-abi=soft -O2 -std=gnu++11 -Wall -fno-exceptions -DPC_BUILD \
+              -I/usr/include/arm-linux-gnueabi -L/usr/lib/arm-linux-gnueabi \
+              -Wl,-rpath-link,/usr/lib/arm-linux-gnueabi \
+              C_Engine/main.cpp -o /tmp/brainblox/BrainBlox -lSDL -lGL -lGLU
+            file /tmp/brainblox/BrainBlox
+            arm-linux-gnueabi-readelf -h -A -d /tmp/brainblox/BrainBlox
+          '
