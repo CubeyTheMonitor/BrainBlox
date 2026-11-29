@@ -19,6 +19,9 @@ static RECT viewRect,statusRect,modeRect,exitRect;
 static bool dirty=true,uncapped=false,demo=false;
 static bool keys[256];
 static DWORD lastStep,interval,rTotal,uTotal,bTotal;
+static DWORD simAccum;
+static int moveRemX,moveRemZ,lastKey;
+static const DWORD SIM_MS=33;
 static int fps,rAvg,uAvg,bAvg,frames;
 static int camX=0,camZ=-190,yaw=0;
 static const int camY=58;
@@ -150,17 +153,27 @@ static bool freeAt(int x,int z){
         if(b.y0<camY&&x>b.x0-10&&x<b.x1+10&&z>b.z0-10&&z<b.z1+10)return false;
     }return true;
 }
-static void step(DWORD now){
-    DWORD dt=now-lastStep;lastStep=now;
-    int dist=hi(1,120*(int)lo((int)dt,80)/1000);
+// Fixed simulation step independent of rendering frequency.
+// Keep fractional movement so short ticks and diagonal angles cannot erase walking.
+static void simulate(){
     if(keys[VK_LEFT]||keys['Q'])yaw=(yaw+127)&127;
     if(keys[VK_RIGHT]||keys['E']||demo)yaw=(yaw+1)&127;
     int f=(keys['W']||keys[VK_UP]?1:0)-(keys['S']||keys[VK_DOWN]?1:0);
     int s=(keys['D']?1:0)-(keys['A']?1:0);
+    if(!f&&!s){moveRemX=moveRemZ=0;return;}
     int sn=sin128[yaw],cs=sin128[(yaw+32)&127];
-    int dx=(sn*f+cs*s)*dist/1024,dz=(cs*f-sn*s)*dist/1024;
-    if(freeAt(camX+dx,camZ))camX+=dx;
-    if(freeAt(camX,camZ+dz))camZ+=dz;
+    int dist=f&&s?724:1024; // normalize diagonal movement, Q10
+    int vx=(sn*f+cs*s)*4*dist/1024+moveRemX;
+    int vz=(cs*f-sn*s)*4*dist/1024+moveRemZ;
+    int dx=vx/1024,dz=vz/1024;
+    moveRemX=vx-dx*1024;moveRemZ=vz-dz*1024;
+    if(freeAt(camX+dx,camZ))camX+=dx;else moveRemX=0;
+    if(freeAt(camX,camZ+dz))camZ+=dz;else moveRemZ=0;
+}
+static void step(DWORD now){
+    DWORD elapsed=now-lastStep;lastStep=now;
+    simAccum+=elapsed>132?132:elapsed;
+    while(simAccum>=SIM_MS){simulate();simAccum-=SIM_MS;}
 }
 static void layout(HWND hwnd){
     RECT r;GetClientRect(hwnd,&r);int w=r.right,h=r.bottom;
@@ -171,7 +184,7 @@ static void layout(HWND hwnd){
     exitRect={w*3/4,hi(0,h-24),w,h};
 }
 static void resetStats(){
-    interval=lastStep=GetTickCount();frames=fps=rAvg=uAvg=bAvg=0;
+    interval=GetTickCount();frames=fps=rAvg=uAvg=bAvg=0;
     rTotal=uTotal=bTotal=0;
 }
 static void fill(HDC dc,int x,int y,int w,int h){
@@ -190,10 +203,10 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         bi.header.biPlanes=1;bi.header.biBitCount=16;bi.header.biCompression=BI_BITFIELDS;
         bi.masks[0]=0xf800;bi.masks[1]=0x07e0;bi.masks[2]=0x001f;
         void* ptr=NULL;if(memdc)bitmap=CreateDIBSection(memdc,(BITMAPINFO*)&bi,DIB_RGB_COLORS,&ptr,NULL,0);
-        if(!bitmap||!ptr){MessageBox(hwnd,TEXT("RGB565 bitmap failed"),TEXT("BrainBlox V5"),MB_OK);return -1;}
+        if(!bitmap||!ptr){MessageBox(hwnd,TEXT("RGB565 bitmap failed"),TEXT("BrainBlox V5.1"),MB_OK);return -1;}
         oldbitmap=SelectObject(memdc,bitmap);dib=(uint16_t*)ptr;
         if(!oldbitmap||oldbitmap==(HGDIOBJ)-1){oldbitmap=NULL;return -1;}
-        setMode(0);layout(hwnd);resetStats();SetTimer(hwnd,1,33,NULL);return 0;
+        setMode(0);layout(hwnd);lastStep=GetTickCount();resetStats();SetTimer(hwnd,1,33,NULL);return 0;
     }
     case WM_SIZE:layout(hwnd);InvalidateRect(hwnd,NULL,FALSE);return 0;
     case WM_TIMER:step(GetTickCount());dirty=true;InvalidateRect(hwnd,&viewRect,FALSE);return 0;
@@ -223,9 +236,9 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         if(IntersectRect(&hit,&ps.rcPaint,&statusRect)){
             FillRect(dc,&statusRect,(HBRUSH)GetStockObject(BLACK_BRUSH));
             SetTextColor(dc,RGB(255,255,255));SetBkMode(dc,TRANSPARENT);
-            TCHAR line[128];wsprintf(line,TEXT("V5 %dx%d | %d FPS | R%d U%d B%d ms"),W,H,fps,rAvg,uAvg,bAvg);
+            TCHAR line[128];wsprintf(line,TEXT("V5.1 %dx%d | %d FPS | R%d U%d B%d ms"),W,H,fps,rAvg,uAvg,bAvg);
             RECT row={0,h-48,w,h-24};DrawText(dc,line,-1,&row,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
-            wsprintf(line,TEXT("M: res | F: %s | WASD/arrows"),uncapped?TEXT("fast"):TEXT("30"));
+            wsprintf(line,TEXT("M: res | F: %s | Key %d | %d,%d"),uncapped?TEXT("fast"):TEXT("30"),lastKey,camX,camZ);
             DrawText(dc,line,-1,&modeRect,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
             DrawText(dc,TEXT("Exit"),-1,&exitRect,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
         }
@@ -233,15 +246,15 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     }
     case WM_KEYDOWN:{
         if(wp==VK_ESCAPE){DestroyWindow(hwnd);return 0;}
-        bool first=wp<256&&!keys[wp];if(wp<256)keys[wp]=true;
+        lastKey=(int)wp;bool first=wp<256&&!keys[wp];if(wp<256)keys[wp]=true;
         if(first&&wp=='M')switchMode(hwnd);
         if(first&&wp=='F'){uncapped=!uncapped;KillTimer(hwnd,1);SetTimer(hwnd,1,uncapped?10:33,NULL);resetStats();InvalidateRect(hwnd,&statusRect,FALSE);}
         if(first&&wp==VK_SPACE)demo=!demo;
-        if(first&&wp=='R'){camX=0;camZ=-190;yaw=0;demo=false;}
+        if(first&&wp=='R'){camX=0;camZ=-190;yaw=0;demo=false;moveRemX=moveRemZ=0;}
         return 0;
     }
     case WM_KEYUP:if(wp<256)keys[wp]=false;return 0;
-    case WM_KILLFOCUS:memset(keys,0,sizeof(keys));return 0;
+    case WM_KILLFOCUS:memset(keys,0,sizeof(keys));moveRemX=moveRemZ=0;return 0;
     case WM_LBUTTONDOWN:{
         SetFocus(hwnd);POINT p={(short)LOWORD(lp),(short)HIWORD(lp)};
         if(PtInRect(&exitRect,p))DestroyWindow(hwnd);
