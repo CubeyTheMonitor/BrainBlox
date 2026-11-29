@@ -32,6 +32,7 @@ jobs:
           file "$dest/AppMain.exe"
           arm-mingw32ce-objdump -p "$dest/AppMain.exe" > imports.txt
           cat imports.txt
+          cp experiments/braince/sample.rbxlx "$dest/map.rbxlx"
           touch "$dest/index.din" "$dest/AppMain.cfg"
           cd package
           zip -r ../brainblox-ce-test.zip .
