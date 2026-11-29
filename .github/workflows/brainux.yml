@@ -19,19 +19,44 @@ jobs:
       - uses: actions/checkout@v4
       - name: Cross-compile ARMv5TE Linux baseline
         run: |
-          docker run --rm -v "$GITHUB_WORKSPACE:/project" -w /project debian:bullseye bash -euxo pipefail -c '
-            dpkg --add-architecture armel
-            # Bullseye armel was removed from the live Debian mirrors in 2025.
-            # Use a signed, dated archive with both amd64 and armel packages.
-            printf "%s\n" "deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20250701T000000Z/ bullseye main" > /etc/apt/sources.list
-            rm -f /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources
-            apt-get -o Acquire::Retries=3 update
-            apt-get install -y --no-install-recommends g++-arm-linux-gnueabi binutils-arm-linux-gnueabi file libsdl1.2-dev:armel libgl1-mesa-dev:armel libglu1-mesa-dev:armel
-            mkdir -p /tmp/brainblox
-            arm-linux-gnueabi-g++ -march=armv5te -mfloat-abi=soft -O2 -std=gnu++11 -Wall -fno-exceptions -DPC_BUILD \
-              -I/usr/include/arm-linux-gnueabi -L/usr/lib/arm-linux-gnueabi \
-              -Wl,-rpath-link,/usr/lib/arm-linux-gnueabi \
-              C_Engine/main.cpp -o /tmp/brainblox/BrainBlox -lSDL -lGL -lGLU
-            file /tmp/brainblox/BrainBlox
-            arm-linux-gnueabi-readelf -h -A -d /tmp/brainblox/BrainBlox
-          '
+          docker run --rm -i -v "$GITHUB_WORKSPACE:/project" -w /project debian:bullseye bash -euxo pipefail <<'BUILD'
+          # Install the host cross compiler from the current amd64 mirror.
+          apt-get update
+          apt-get install -y --no-install-recommends g++-arm-linux-gnueabi binutils-arm-linux-gnueabi file ca-certificates
+          # Download target packages into a separate, empty package database.
+          # Never install archived armel packages alongside host libc.
+          mkdir -p /tmp/armapt/lists/partial /tmp/armapt/archives/partial /opt/armel-root /tmp/brainblox
+          touch /tmp/armapt/status
+          printf '%s\n' 'deb [arch=armel check-valid-until=no] http://snapshot.debian.org/archive/debian/20250701T000000Z/ bullseye main' > /tmp/armapt/sources.list
+          aptopts=(
+            -o APT::Architecture=armel
+            -o APT::Architectures::=armel
+            -o Dir::Etc::sourcelist=/tmp/armapt/sources.list
+            -o Dir::Etc::sourceparts=-
+            -o Dir::State::lists=/tmp/armapt/lists
+            -o Dir::State::status=/tmp/armapt/status
+            -o Dir::Cache::archives=/tmp/armapt/archives
+            -o Dir::Cache::pkgcache=
+            -o Dir::Cache::srcpkgcache=
+            -o Acquire::Retries=3
+          )
+          apt-get "${aptopts[@]}" update
+          apt-get "${aptopts[@]}" -y --download-only --no-install-recommends install libsdl1.2-dev:armel libgl1-mesa-dev:armel libglu1-mesa-dev:armel
+          for pkg in /tmp/armapt/archives/*.deb; do
+            dpkg-deb -x "$pkg" /opt/armel-root
+          done
+          # Resolve absolute library symlinks relative to the isolated target root.
+          find /opt/armel-root -type l | while read -r link; do
+            target=$(readlink "$link")
+            if [[ "$target" == /* ]]; then
+              ln -snf "$(realpath -m --relative-to="$(dirname "$link")" "/opt/armel-root$target")" "$link"
+            fi
+          done
+          arm-linux-gnueabi-g++ -march=armv5te -mfloat-abi=soft -O2 -std=gnu++11 -Wall -fno-exceptions -DPC_BUILD \
+            -I/opt/armel-root/usr/include -I/opt/armel-root/usr/include/arm-linux-gnueabi \
+            -L/opt/armel-root/usr/lib/arm-linux-gnueabi \
+            -Wl,-rpath-link,/opt/armel-root/usr/lib/arm-linux-gnueabi:/opt/armel-root/lib/arm-linux-gnueabi \
+            C_Engine/main.cpp -o /tmp/brainblox/BrainBlox -lSDL -lGL -lGLU
+          file /tmp/brainblox/BrainBlox
+          arm-linux-gnueabi-readelf -h -A -d /tmp/brainblox/BrainBlox
+          BUILD
