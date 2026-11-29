@@ -7,13 +7,18 @@
 #include <string.h>
 
 static const int W=256,H=192;
-static HDC memdc, frameDC;
-static HBITMAP frameBitmap;
-static HGDIOBJ frameOld;
-static int frameW, frameH;
+static HDC memdc;
+alignas(4) static uint16_t ramPixels[W*H];
+static uint16_t* dibPixels;
+static DWORD renderTotal,copyTotal,blitTotal;
+static int renderAvg,copyAvg,blitAvg;
+static DWORD animationStart;
+static int animationAngle;
+static RECT cubeRect,statusRect;
+static bool dirty=true;
 static HBITMAP bitmap;
 static HGDIOBJ oldbitmap;
-static uint16_t* pixels;
+static uint16_t* pixels=ramPixels;
 static int angle=0, tilt=3, lastKey=0, fps=0, frames=0;
 static bool animate=false;
 static DWORD interval;
@@ -56,29 +61,23 @@ static void render(){
     for(int i=0;i<6;++i)for(int j=i+1;j<6;++j)if(depth[order[j]]>depth[order[i]]){int t=order[i];order[i]=order[j];order[j]=t;}
     for(int i=0;i<6;++i){const Face& f=faces[order[i]];triangle(p[f.a],p[f.b],p[f.c],(uint16_t)f.color);triangle(p[f.a],p[f.c],p[f.d],(uint16_t)f.color);}
 }
-// Draw every element into a persistent back buffer, then present once.
-static void freeFrame(){
-    if(frameDC&&frameOld)SelectObject(frameDC,frameOld);
-    if(frameBitmap)DeleteObject(frameBitmap);
-    if(frameDC)DeleteDC(frameDC);
-    frameDC=NULL;frameBitmap=NULL;frameOld=NULL;frameW=frameH=0;
-}
-static bool ensureFrame(HDC dc,int w,int h){
-    if(frameDC&&frameBitmap&&frameW==w&&frameH==h)return true;
-    freeFrame();
-    if(w<=0||h<=0)return false;
-    frameDC=CreateCompatibleDC(dc);
-    if(!frameDC)return false;
-    frameBitmap=CreateCompatibleBitmap(dc,w,h);
-    if(!frameBitmap){freeFrame();return false;}
-    frameOld=SelectObject(frameDC,frameBitmap);
-    if(!frameOld||frameOld==(HGDIOBJ)-1){frameOld=NULL;freeFrame();return false;}
-    frameW=w;frameH=h;return true;
+// Present the 256x192 DIB directly, without StretchBlt or full-screen copies.
+static void layout(HWND hwnd){
+    RECT r;GetClientRect(hwnd,&r);int w=r.right,h=r.bottom;
+    int x=hi(0,(w-W)/2),y=hi(0,(h-48-H)/2);
+    cubeRect={x,y,x+W,y+H};
+    statusRect={0,hi(0,h-48),w,h};
+    exitRect={w*3/4,hi(0,h-24),w,h};
 }
 static void setAnimation(HWND hwnd,bool on){
-    animate=on;frames=0;fps=0;interval=GetTickCount();
-    if(on)SetTimer(hwnd,1,50,NULL);else KillTimer(hwnd,1);
-    InvalidateRect(hwnd,NULL,FALSE);
+    animate=on;frames=0;fps=0;renderTotal=copyTotal=blitTotal=0;
+    interval=animationStart=GetTickCount();animationAngle=angle;
+    if(on)SetTimer(hwnd,1,30,NULL);else KillTimer(hwnd,1);
+    InvalidateRect(hwnd,&statusRect,FALSE);
+}
+static void fill(HDC dc,int x,int y,int w,int h){
+    if(w<=0||h<=0)return;
+    RECT r={x,y,x+w,y+h};FillRect(dc,&r,(HBRUSH)GetStockObject(BLACK_BRUSH));
 }
 static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     switch(msg){
@@ -87,39 +86,56 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         BITMAPINFO bi={};bi.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);bi.bmiHeader.biWidth=W;bi.bmiHeader.biHeight=-H;bi.bmiHeader.biPlanes=1;bi.bmiHeader.biBitCount=16;bi.bmiHeader.biCompression=BI_RGB;
         void* ptr=NULL;bitmap=CreateDIBSection(memdc,&bi,DIB_RGB_COLORS,&ptr,NULL,0);
         if(!bitmap||!ptr){MessageBox(hwnd,TEXT("16-bit DIB allocation failed"),TEXT("BrainBlox CE"),MB_OK);return -1;}
-        pixels=(uint16_t*)ptr;oldbitmap=SelectObject(memdc,bitmap);
-        interval=GetTickCount();return 0;
+        dibPixels=(uint16_t*)ptr;oldbitmap=SelectObject(memdc,bitmap);
+        interval=GetTickCount();layout(hwnd);return 0;
     }
-    case WM_TIMER:if(animate){angle=(angle+1)&31;InvalidateRect(hwnd,NULL,FALSE);}return 0;
+    case WM_SIZE:layout(hwnd);InvalidateRect(hwnd,NULL,FALSE);return 0;
+    case WM_TIMER:if(animate){
+        angle=(animationAngle+(GetTickCount()-animationStart)/100)&31;
+        dirty=true;InvalidateRect(hwnd,&cubeRect,FALSE);
+    }return 0;
     case WM_ERASEBKGND:return 1;
     case WM_PAINT:{
-        PAINTSTRUCT ps;HDC dc=BeginPaint(hwnd,&ps);RECT r;GetClientRect(hwnd,&r);
+        PAINTSTRUCT ps;HDC dc=BeginPaint(hwnd,&ps);RECT r,hit;GetClientRect(hwnd,&r);
         int w=r.right,h=r.bottom;
-        if(!ensureFrame(dc,w,h)){
-            SetBkMode(dc,TRANSPARENT);
-            DrawText(dc,TEXT("Back buffer allocation failed"),-1,&r,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
-            EndPaint(hwnd,&ps);return 0;
-        }
-        FillRect(frameDC,&r,(HBRUSH)GetStockObject(BLACK_BRUSH));
-        if(pixels&&w>0&&h>48){
-            render();
-            int dw=w,dh=dw*H/W;if(dh>h-48){dh=h-48;dw=dh*W/H;}
-            if(!StretchBlt(frameDC,(w-dw)/2,0,dw,dh,memdc,0,0,W,H,SRCCOPY))
-                BitBlt(frameDC,0,0,lo(w,W),lo(h-48,H),memdc,0,0,SRCCOPY);
-            if(animate){
-                ++frames;DWORD elapsed=GetTickCount()-interval;
-                if(elapsed>=1000){fps=(int)(frames*1000/elapsed);frames=0;interval=GetTickCount();}
+        // Clear only the area outside the image. Never blank the cube before presenting it.
+        if(IntersectRect(&hit,&ps.rcPaint,&cubeRect)&&dibPixels){
+            DWORD t0=GetTickCount(),t1=t0,t2=t0;
+            bool rendered=dirty;
+            if(dirty){
+                render();t1=GetTickCount();
+                memcpy(dibPixels,ramPixels,sizeof(ramPixels));t2=GetTickCount();
+                dirty=false;
+            }
+            BitBlt(dc,cubeRect.left,cubeRect.top,W,H,memdc,0,0,SRCCOPY);
+            DWORD t3=GetTickCount();
+            if(animate&&rendered){
+                ++frames;renderTotal+=t1-t0;copyTotal+=t2-t1;blitTotal+=t3-t2;
+                DWORD elapsed=t3-interval;
+                if(elapsed>=1000){
+                    fps=(int)(frames*1000/elapsed);
+                    renderAvg=(int)(renderTotal/frames);copyAvg=(int)(copyTotal/frames);blitAvg=(int)(blitTotal/frames);
+                    frames=0;renderTotal=copyTotal=blitTotal=0;interval=t3;
+                    InvalidateRect(hwnd,&statusRect,FALSE);
+                }
             }
         }
-        SetTextColor(frameDC,RGB(255,255,255));SetBkMode(frameDC,TRANSPARENT);
-        TCHAR line[100];
-        if(animate)wsprintf(line,TEXT("CE v2 | %d FPS | Key %d"),fps,lastKey);
-        else wsprintf(line,TEXT("CE v2 | Paused | Key %d"),lastKey);
-        RECT status={0,h-48,w,h-24};DrawText(frameDC,line,-1,&status,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
-        exitRect.left=w*3/4;exitRect.top=h-24;exitRect.right=w;exitRect.bottom=h;
-        RECT help={0,h-24,w*3/4,h};DrawText(frameDC,TEXT("Arrows: rotate / Space: play"),-1,&help,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
-        DrawText(frameDC,TEXT("Exit"),-1,&exitRect,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
-        BitBlt(dc,0,0,w,h,frameDC,0,0,SRCCOPY);
+        if(ps.rcPaint.left<cubeRect.left||ps.rcPaint.right>cubeRect.right||ps.rcPaint.top<cubeRect.top||ps.rcPaint.bottom>cubeRect.bottom){
+            fill(dc,0,0,w,cubeRect.top);
+            fill(dc,0,cubeRect.top,cubeRect.left,H);
+            fill(dc,cubeRect.right,cubeRect.top,w-cubeRect.right,H);
+            fill(dc,0,cubeRect.bottom,w,hi(0,statusRect.top-cubeRect.bottom));
+        }
+        if(IntersectRect(&hit,&ps.rcPaint,&statusRect)){
+            FillRect(dc,&statusRect,(HBRUSH)GetStockObject(BLACK_BRUSH));
+            SetTextColor(dc,RGB(255,255,255));SetBkMode(dc,TRANSPARENT);
+            TCHAR line[128];
+            if(animate)wsprintf(line,TEXT("V3 %d FPS | Render %d Copy %d Blit %d ms"),fps,renderAvg,copyAvg,blitAvg);
+            else wsprintf(line,TEXT("V3 Paused | Render %d Copy %d Blit %d ms"),renderAvg,copyAvg,blitAvg);
+            RECT status={0,h-48,w,h-24};DrawText(dc,line,-1,&status,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
+            RECT help={0,h-24,w*3/4,h};DrawText(dc,TEXT("Arrows: rotate / Space: play"),-1,&help,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
+            DrawText(dc,TEXT("Exit"),-1,&exitRect,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
+        }
         EndPaint(hwnd,&ps);return 0;
     }
     case WM_KEYDOWN:
@@ -138,7 +154,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     }
     case WM_CLOSE:DestroyWindow(hwnd);return 0;
     case WM_DESTROY:
-        KillTimer(hwnd,1);freeFrame();if(oldbitmap)SelectObject(memdc,oldbitmap);if(bitmap)DeleteObject(bitmap);if(memdc)DeleteDC(memdc);PostQuitMessage(0);return 0;
+        KillTimer(hwnd,1);if(oldbitmap)SelectObject(memdc,oldbitmap);if(bitmap)DeleteObject(bitmap);if(memdc)DeleteDC(memdc);PostQuitMessage(0);return 0;
     }
     return DefWindowProc(hwnd,msg,wp,lp);
 }
