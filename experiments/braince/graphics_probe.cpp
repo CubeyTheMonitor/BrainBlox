@@ -1,4 +1,4 @@
-// Independent BrainBlox CE V9.1 optimized depth rendering and movement.
+// Independent BrainBlox CE V9.2 optimized depth rendering and movement.
 // No OpenBLOX assets or engine code; standard GDI only.
 #define UNICODE
 #define _UNICODE
@@ -13,7 +13,8 @@
 static const int MAX_W=800,MAX_H=480,NEAR_Z=12;
 static int OW=256,OH=192,mode=1,W=128,H=96;
 static const int scales[]={33,50,67,100};
-static uint16_t pixels[MAX_W*MAX_H], zbuffer[MAX_W*MAX_H];
+alignas(4) static uint16_t pixels[MAX_W*MAX_H];
+static uint16_t zbuffer[MAX_W*MAX_H];
 static int xmap[MAX_W],ymap[MAX_H];
 enum Screen { TITLE, MAIN, MAPS, SETTINGS, PAUSE, GAME };
 static Screen screen=TITLE,settingsBack=MAIN;
@@ -276,6 +277,8 @@ static bool project(const V* world,uint16_t color,Poly& out){
     out.n=n;out.depth=depth/n;out.color=color;return true;
 }
 // Scanline polygon fill: the clipped faces are convex. Only a few divisions per row.
+// Reciprocal table for the common short scanline widths.
+static uint32_t spanRecip[MAX_W+1];
 static void drawPoly(const Poly& p){
     int ymin=H,ymax=-1;
     for(int i=0;i<p.n;++i){ymin=lo(ymin,p.p[i].y);ymax=hi(ymax,p.p[i].y);}
@@ -299,12 +302,32 @@ static void drawPoly(const Poly& p){
         }
         if(left>right||right<0||left>=W)continue;
         int start=hi(0,left),end=lo(W-1,right);
-        int dq=right>left?(rq-lq)*256/(right-left):0;
+        int width=right-left,delta=(rq-lq)*256;
+        int dq=0;
+        if(width>0){
+            if(width<=MAX_W){
+                // Q16 reciprocal, split product to avoid 64-bit division.
+                uint32_t magnitude=(uint32_t)abs(delta),recip=spanRecip[width];
+                uint32_t step=(magnitude>>16)*recip+(((magnitude&65535u)*recip)>>16);
+                while(step*(uint32_t)width>magnitude)--step;
+                while((step+1)*(uint32_t)width<=magnitude)++step;
+                dq=delta<0?-(int)step:(int)step;
+            }else dq=delta/width;
+        }
         int q=lq*256+dq*(start-left);
         uint16_t* dst=pixels+y*W+start;uint16_t* z=zbuffer+y*W+start;
-        for(int x=start;x<=end;++x,q+=dq,++dst,++z){
-            unsigned depth=(unsigned)hi(1,q>>8);
-            if(depth>=*z){*z=(uint16_t)depth;*dst=p.color;}
+        int countPixels=end-start+1;
+        const uint16_t color=p.color;
+        // Constant-depth faces need no per-pixel interpolation.
+        if(dq==0){
+            uint16_t depth=(uint16_t)clamp(q>>8,1,65535);
+            while(countPixels--){if(depth>=*z){*z=depth;*dst=color;}++z;++dst;}
+        }else{
+            while(countPixels--){
+                uint16_t depth=(uint16_t)clamp(q>>8,1,65535);
+                if(depth>=*z){*z=depth;*dst=color;}
+                q+=dq;++z;++dst;
+            }
         }
     }
 }
@@ -386,21 +409,35 @@ static void addRotated(int index){
     }
 }
 static void render(){
+    if(!spanRecip[1])for(int i=1;i<=MAX_W;++i)spanRecip[i]=65536u/i;
     memset(zbuffer,0,W*H*sizeof(uint16_t));
     updateCamera();
     uint16_t sky=rgb(135,190,235),ground=rgb(101,156,73);
     int horizon=clamp(H/2-(W*5/8)*spitch/cpitch,0,H);
-    for(int i=0;i<W*H;++i)pixels[i]=(imported||i<horizon*W)?sky:ground;
-    // Checkerboard baseplate, drawn before solid objects.
+    // Fill paired RGB565 pixels with aligned 32-bit stores.
+    int skyCount=imported?W*H:horizon*W;
+    int total=W*H;
+    uint32_t skyPair=(uint32_t)sky|((uint32_t)sky<<16),groundPair=(uint32_t)ground|((uint32_t)ground<<16);
+    typedef uint32_t AliasWord __attribute__((may_alias));
+    AliasWord* pairs=(AliasWord*)pixels;
+    int i=0;for(;i<skyCount/2;++i)pairs[i]=skyPair;
+    for(;i<total/2;++i)pairs[i]=groundPair;
+    if(skyCount&1)pixels[skyCount-1]=sky;
+    if(total&1)pixels[total-1]=skyCount==total?sky:ground;
+    // Collect visible geometry, then draw nearer faces first.
+    np=0;for(int i=0;i<NB;++i){if(hidden[i])continue;const Box& b=blocks[i];if(!visibleBounds(b.x0,b.y0,b.z0,b.x1,b.y1,b.z1))continue;if(hasRotation[i])addRotated(i);else addBox(blocks[i]);}
+    if(drawAvatar)addAvatar();
+    static int next[(MAX_BOXES+6)*6];
+    int head[32];for(int i=0;i<32;++i)head[i]=-1;
+    for(int i=np-1;i>=0;--i){int bucket=clamp(polys[i].depth/64,0,31);next[i]=head[bucket];head[bucket]=i;}
+    for(int bucket=0;bucket<32;++bucket)for(int i=head[bucket];i>=0;i=next[i])drawPoly(polys[i]);
     if(!imported)for(int z=-480;z<480;z+=80)for(int x=-480;x<480;x+=80){
         if(!visibleBounds(x,0,z,x+80,0,z+80))continue;
         V v[4]={{x,0,z},{x+80,0,z},{x+80,0,z+80},{x,0,z+80}};
         Poly p;
         if(project(v,((x/80+z/80)&1)?rgb(98,151,70):rgb(111,166,80),p))drawPoly(p);
     }
-    np=0;for(int i=0;i<NB;++i){if(hidden[i])continue;const Box& b=blocks[i];if(!visibleBounds(b.x0,b.y0,b.z0,b.x1,b.y1,b.z1))continue;if(hasRotation[i])addRotated(i);else addBox(blocks[i]);}
-    if(drawAvatar)addAvatar();
-    for(int i=0;i<np;++i)drawPoly(polys[i]);
+
 }
 static void setMode(int m){
     mode=m;W=hi(2,OW*scales[m]/100);H=hi(2,OH*scales[m]/100);
@@ -682,7 +719,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         if(!memdc)return -1;
         initPath();readSettings();initAudio();
         LOGFONT lf={};lf.lfHeight=-27;lf.lfWeight=FW_BOLD;lstrcpy(lf.lfFaceName,TEXT("Tahoma"));titleFont=CreateFontIndirect(&lf);
-        if(!layout(hwnd)){MessageBox(hwnd,TEXT("RGB565 bitmap allocation failed"),TEXT("BrainBlox V9.1"),MB_OK);return -1;}
+        if(!layout(hwnd)){MessageBox(hwnd,TEXT("RGB565 bitmap allocation failed"),TEXT("BrainBlox V9.2"),MB_OK);return -1;}
         loadDemo();setScreen(hwnd,TITLE);return 0;
     }
     case WM_SIZE:if(memdc)layout(hwnd);InvalidateRect(hwnd,NULL,FALSE);return 0;
@@ -759,7 +796,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
 int WINAPI WinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int){
     WNDCLASS wc={};wc.hInstance=instance;wc.lpszClassName=TEXT("BrainBloxCEProbe");wc.lpfnWndProc=proc;wc.hCursor=LoadCursor(NULL,IDC_ARROW);
     if(!RegisterClass(&wc))return 1;
-    HWND hwnd=CreateWindowEx(0,wc.lpszClassName,TEXT("BrainBlox V9.1"),WS_POPUP,0,0,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN),NULL,NULL,instance,NULL);
+    HWND hwnd=CreateWindowEx(0,wc.lpszClassName,TEXT("BrainBlox V9.2"),WS_POPUP,0,0,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN),NULL,NULL,instance,NULL);
     if(!hwnd)return 2;ShowWindow(hwnd,SW_SHOW);SetForegroundWindow(hwnd);SetFocus(hwnd);UpdateWindow(hwnd);
     MSG m={};while(GetMessage(&m,NULL,0,0)>0){TranslateMessage(&m);DispatchMessage(&m);}return (int)m.wParam;
 }
