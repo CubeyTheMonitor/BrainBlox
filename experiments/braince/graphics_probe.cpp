@@ -1,4 +1,4 @@
-// Independent BrainBlox CE V9 depth rendering and movement.
+// Independent BrainBlox CE V9.1 optimized depth rendering and movement.
 // No OpenBLOX assets or engine code; standard GDI only.
 #define UNICODE
 #define _UNICODE
@@ -236,6 +236,20 @@ static V camera(V p){
     int x=(dx*cy-dz*sy)/1024,z=(dx*sy+dz*cy)/1024;
     return {x,(dy*cpitch+z*spitch)/1024,(z*cpitch-dy*spitch)/1024};
 }
+// Conservative bounding sphere test, using an L1 radius and rounding margin.
+static bool visibleBounds(int x0,int y0,int z0,int x1,int y1,int z1){
+    V c=camera({(x0+x1)/2,(y0+y1)/2,(z0+z1)/2});
+    int r=(x1-x0+y1-y0+z1-z0+3)/2+8;
+    if(c.z+r<NEAR_Z)return false;
+    // Keep large objects and near-plane intersections.
+    if(c.z<=r+NEAR_Z)return true;
+    int focal=W*5/8;
+    if((abs(c.x)-r)*focal>(c.z+r)*(W/2+2))return false;
+    if((abs(c.y)-r)*focal>(c.z+r)*(H/2+2))return false;
+    // Far distance is deliberately generous, and bounds-aware.
+    if(c.z-r>12000)return false;
+    return true;
+}
 static V intersectNear(V a,V b){
     int n=NEAR_Z-a.z,d=b.z-a.z;
     return {a.x+(int)((int64_t)(b.x-a.x)*n/d),a.y+(int)((int64_t)(b.y-a.y)*n/d),NEAR_Z};
@@ -266,15 +280,22 @@ static void drawPoly(const Poly& p){
     int ymin=H,ymax=-1;
     for(int i=0;i<p.n;++i){ymin=lo(ymin,p.p[i].y);ymax=hi(ymax,p.p[i].y);}
     ymin=hi(0,ymin);ymax=lo(H-1,ymax);
+    struct Edge {int start,end,x,q,dx,dq;};
+    Edge edges[5];int count=0;
+    for(int i=0;i<p.n;++i){
+        P a=p.p[i],b=p.p[(i+1)%p.n];if(a.y>b.y){P t=a;a=b;b=t;}
+        if(a.y==b.y||b.y<=ymin||a.y>ymax)continue;
+        int start=hi(ymin,a.y),end=lo(ymax+1,b.y),dy=b.y-a.y;
+        int dx=(int)((int64_t)(b.x-a.x)*256/dy),dq=(b.q-a.q)*256/dy;
+        edges[count++]={start,end,(int)((int64_t)a.x*256+(int64_t)dx*(start-a.y)),a.q*256+dq*(start-a.y),dx,dq};
+    }
     for(int y=ymin;y<=ymax;++y){
         int left=100000,right=-100000,lq=0,rq=0;
-        for(int i=0;i<p.n;++i){
-            P a=p.p[i],b=p.p[(i+1)%p.n];
-            if(a.y>b.y){P t=a;a=b;b=t;}
-            if(y<a.y||y>=b.y)continue;
-            int x=a.x+(int)((int64_t)(b.x-a.x)*(y-a.y)/(b.y-a.y));
-            int q=a.q+(int)((int64_t)(b.q-a.q)*(y-a.y)/(b.y-a.y));
+        for(int i=0;i<count;++i){
+            Edge& e=edges[i];if(y<e.start||y>=e.end)continue;
+            int x=e.x/256,q=e.q/256;
             if(x<left){left=x;lq=q;}if(x>right){right=x;rq=q;}
+            e.x+=e.dx;e.q+=e.dq;
         }
         if(left>right||right<0||left>=W)continue;
         int start=hi(0,left),end=lo(W-1,right);
@@ -282,7 +303,7 @@ static void drawPoly(const Poly& p){
         int q=lq*256+dq*(start-left);
         uint16_t* dst=pixels+y*W+start;uint16_t* z=zbuffer+y*W+start;
         for(int x=start;x<=end;++x,q+=dq,++dst,++z){
-            unsigned depth=(unsigned)clamp(q>>8,1,65535);
+            unsigned depth=(unsigned)hi(1,q>>8);
             if(depth>=*z){*z=(uint16_t)depth;*dst=p.color;}
         }
     }
@@ -356,7 +377,13 @@ static void addAvatar(){
 static void addRotated(int index){
     static const int ids[6][4]={{0,3,2,1},{4,5,6,7},{0,4,7,3},{1,2,6,5},{0,1,5,4},{3,7,6,2}};
     static const int lights[6]={210,180,155,185,110,256};
-    for(int f=0;f<6;++f){V q[4];for(int j=0;j<4;++j)q[j]=rotatedVerts[index][ids[f][j]];face(q,shade(blocks[index].c,lights[f]));}
+    for(int f=0;f<6;++f){
+        V q[4];for(int j=0;j<4;++j)q[j]=rotatedVerts[index][ids[f][j]];
+        V a={q[1].x-q[0].x,q[1].y-q[0].y,q[1].z-q[0].z};
+        V b={q[2].x-q[0].x,q[2].y-q[0].y,q[2].z-q[0].z};
+        int64_t nx=(int64_t)a.y*b.z-(int64_t)a.z*b.y,ny=(int64_t)a.z*b.x-(int64_t)a.x*b.z,nz=(int64_t)a.x*b.y-(int64_t)a.y*b.x;
+        if(nx*(camX-q[0].x)+ny*(camY-q[0].y)+nz*(camZ-q[0].z)>=0)face(q,shade(blocks[index].c,lights[f]));
+    }
 }
 static void render(){
     memset(zbuffer,0,W*H*sizeof(uint16_t));
@@ -366,11 +393,12 @@ static void render(){
     for(int i=0;i<W*H;++i)pixels[i]=(imported||i<horizon*W)?sky:ground;
     // Checkerboard baseplate, drawn before solid objects.
     if(!imported)for(int z=-480;z<480;z+=80)for(int x=-480;x<480;x+=80){
+        if(!visibleBounds(x,0,z,x+80,0,z+80))continue;
         V v[4]={{x,0,z},{x+80,0,z},{x+80,0,z+80},{x,0,z+80}};
         Poly p;
         if(project(v,((x/80+z/80)&1)?rgb(98,151,70):rgb(111,166,80),p))drawPoly(p);
     }
-    np=0;for(int i=0;i<NB;++i){if(hidden[i])continue;if(hasRotation[i])addRotated(i);else addBox(blocks[i]);}
+    np=0;for(int i=0;i<NB;++i){if(hidden[i])continue;const Box& b=blocks[i];if(!visibleBounds(b.x0,b.y0,b.z0,b.x1,b.y1,b.z1))continue;if(hasRotation[i])addRotated(i);else addBox(blocks[i]);}
     if(drawAvatar)addAvatar();
     for(int i=0;i<np;++i)drawPoly(polys[i]);
 }
@@ -654,7 +682,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         if(!memdc)return -1;
         initPath();readSettings();initAudio();
         LOGFONT lf={};lf.lfHeight=-27;lf.lfWeight=FW_BOLD;lstrcpy(lf.lfFaceName,TEXT("Tahoma"));titleFont=CreateFontIndirect(&lf);
-        if(!layout(hwnd)){MessageBox(hwnd,TEXT("RGB565 bitmap allocation failed"),TEXT("BrainBlox V9"),MB_OK);return -1;}
+        if(!layout(hwnd)){MessageBox(hwnd,TEXT("RGB565 bitmap allocation failed"),TEXT("BrainBlox V9.1"),MB_OK);return -1;}
         loadDemo();setScreen(hwnd,TITLE);return 0;
     }
     case WM_SIZE:if(memdc)layout(hwnd);InvalidateRect(hwnd,NULL,FALSE);return 0;
@@ -731,7 +759,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
 int WINAPI WinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int){
     WNDCLASS wc={};wc.hInstance=instance;wc.lpszClassName=TEXT("BrainBloxCEProbe");wc.lpfnWndProc=proc;wc.hCursor=LoadCursor(NULL,IDC_ARROW);
     if(!RegisterClass(&wc))return 1;
-    HWND hwnd=CreateWindowEx(0,wc.lpszClassName,TEXT("BrainBlox V9"),WS_POPUP,0,0,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN),NULL,NULL,instance,NULL);
+    HWND hwnd=CreateWindowEx(0,wc.lpszClassName,TEXT("BrainBlox V9.1"),WS_POPUP,0,0,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN),NULL,NULL,instance,NULL);
     if(!hwnd)return 2;ShowWindow(hwnd,SW_SHOW);SetForegroundWindow(hwnd);SetFocus(hwnd);UpdateWindow(hwnd);
     MSG m={};while(GetMessage(&m,NULL,0,0)>0){TranslateMessage(&m);DispatchMessage(&m);}return (int)m.wParam;
 }
