@@ -1,4 +1,4 @@
-// Independent BrainBlox CE V9.2 optimized depth rendering and movement.
+// Independent BrainBlox CE V10 interactive map triggers and movement.
 // No OpenBLOX assets or engine code; standard GDI only.
 #define UNICODE
 #define _UNICODE
@@ -16,7 +16,7 @@ static const int scales[]={33,50,67,100};
 alignas(4) static uint16_t pixels[MAX_W*MAX_H];
 static uint16_t zbuffer[MAX_W*MAX_H];
 static int xmap[MAX_W],ymap[MAX_H];
-enum Screen { TITLE, MAIN, MAPS, SETTINGS, PAUSE, GAME };
+enum Screen { TITLE, MAIN, MAPS, SETTINGS, PAUSE, GAME, COMPLETE };
 static Screen screen=TITLE,settingsBack=MAIN;
 static int selection=0,mapScroll=0,sensitivity=1;
 static bool showFPS=false,musicEnabled=true,compact=false;
@@ -76,6 +76,12 @@ static Box blocks[MAX_BOXES];
 static V rotatedVerts[MAX_BOXES][8];
 static bool hasRotation[MAX_BOXES], hidden[MAX_BOXES];
 static int NB=0;
+enum Trigger { NORMAL, CHECKPOINT, HAZARD, FINISH };
+static Trigger triggers[MAX_BOXES];
+static int checkpoint=-1;
+static bool completed=false;
+static DWORD levelStart=0,finishTime=0;
+static int respawns=0;
 static TCHAR mapStatus[100]=TEXT("Built-in map");
 struct Poly {P p[5];int n,depth;uint16_t color;};
 static Poly polys[(MAX_BOXES+6)*6];
@@ -83,7 +89,7 @@ static Poly polys[(MAX_BOXES+6)*6];
 struct PartData {
     int depth;bool workspace,part,spawn,hasPos,hasSize;
     double pos[3],size[3],rot[9],transparency;
-    int brick;unsigned long color;bool hasColor,nonSolid;
+    int brick;unsigned long color;bool hasColor,nonSolid;Trigger trigger;
 };
 static bool same(const char* a,const char* b){return strcmp(a,b)==0;}
 static bool attr(const char* p,const char* end,const char* name,char* out,int cap){
@@ -117,7 +123,7 @@ static uint16_t brickColor(int id){
 static bool finiteValue(double v){return v>=-1500&&v<=1500;}
 static void finishPart(const PartData& p,bool& gotSpawn){
     if(!p.part||!p.workspace)return;
-    if(!p.hasPos||!p.hasSize||(p.transparency>=0.99&&p.nonSolid)||NB>=MAX_BOXES){++skipped;return;}
+    if(!p.hasPos||!p.hasSize||(p.transparency>=0.99&&p.nonSolid&&p.trigger==NORMAL)||NB>=MAX_BOXES){++skipped;return;}
     double half[3]={};bool rotated=false;
     for(int i=0;i<3;++i){
         if(!finiteValue(p.pos[i])||!(p.size[i]>0&&p.size[i]<=1500)){++skipped;return;}
@@ -130,7 +136,7 @@ static void finishPart(const PartData& p,bool& gotSpawn){
     int low[3],high[3];
     for(int i=0;i<3;++i){int center=(int)(p.pos[i]*8);int radius=hi(1,(int)ceil(half[i]));low[i]=center-radius;high[i]=center+radius;}
     uint16_t c=p.hasColor?rgb((p.color>>16)&255,(p.color>>8)&255,p.color&255):brickColor(p.brick);
-    int index=NB++;
+    int index=NB++;triggers[index]=p.trigger;
     blocks[index]={low[0],low[1],low[2],high[0],high[1],high[2],c,p.nonSolid};
     hidden[index]=p.transparency>=0.99;hasRotation[index]=rotated;
     if(rotated){
@@ -180,6 +186,15 @@ static bool parsePlace(const char* xml){
             if(depth==t.depth+2){
                 property[0]=0;attr(ne,e,"name",property,sizeof(property));propertyDepth=depth;
                 const char* v=e+1;char* end=NULL;
+                if(same(property,"Name")){
+                    while(isspace((unsigned char)*v))++v;
+                    char name[32]={};int n=0;while(*v&&*v!='<'&&n<31)name[n++]=(char)tolower((unsigned char)*v++);
+                    while(n&&isspace((unsigned char)name[n-1]))name[--n]=0;
+                    if(same(name,"checkpoint"))t.trigger=CHECKPOINT;
+                    else if(same(name,"hazard")||same(name,"killbrick"))t.trigger=HAZARD;
+                    else if(same(name,"finish"))t.trigger=FINISH;
+                    v=e+1;
+                }
                 if(same(property,"BrickColor")){long x=strtol(v,&end,10);if(end!=v&&x>=0&&x<10000)t.brick=(int)x;}
                 if(same(property,"CanCollide")){while(isspace((unsigned char)*v))++v;t.nonSolid=!strncmp(v,"false",5)||*v=='0';}
                 if(same(property,"Transparency")){double x=strtod(v,&end);if(end!=v)t.transparency=x;}
@@ -209,10 +224,14 @@ static bool parsePlace(const char* xml){
         else {spawnX=blocks[0].x0-40;spawnZ=blocks[0].z0-100;spawnY=blocks[0].y0+58;}
     }return true;
 }
-static void resetPosition(){playerX=spawnX;playerY=spawnY-58;playerZ=spawnZ;playerYaw=yaw=0;pitch=10;verticalSpeed=0;grounded=false;jumpPending=false;walking=false;walkPhase=0;moveRemX=moveRemZ=0;}
+static void resetPosition(){playerX=spawnX;playerY=spawnY-58;playerZ=spawnZ;if(checkpoint>=0&&checkpoint<NB){const Box& b=blocks[checkpoint];playerX=(b.x0+b.x1)/2;playerY=b.y1;playerZ=(b.z0+b.z1)/2;}playerYaw=yaw=0;pitch=10;verticalSpeed=0;grounded=false;jumpPending=false;walking=false;walkPhase=0;moveRemX=moveRemZ=0;}
 static void loadDemo(){
+    checkpoint=-1;completed=false;respawns=0;memset(triggers,0,sizeof(triggers));
     memset(hasRotation,0,sizeof(hasRotation));memset(hidden,0,sizeof(hidden));
     NB=sizeof(demoBlocks)/sizeof(demoBlocks[0]);memcpy(blocks,demoBlocks,sizeof(demoBlocks));
+    blocks[NB]={-25,0,-100,25,4,-60,0x07ff,false};triggers[NB++]=CHECKPOINT;
+    blocks[NB]={-55,0,25,55,4,55,0xf800,false};triggers[NB++]=HAZARD;
+    blocks[NB]={-25,0,320,25,4,360,0x07e0,false};triggers[NB++]=FINISH;
     imported=false;spawnX=0;spawnY=58;spawnZ=-190;resetPosition();
 }
 static bool loadPlace(const TCHAR* path){
@@ -227,7 +246,7 @@ static bool loadPlace(const TCHAR* path){
     if(ok&&strncmp(buf,"<roblox!",8)!=0)ok=parsePlace(buf);else ok=false;
     free(buf);
     if(!ok){lstrcpy(mapStatus,TEXT("Unsupported/invalid XML map; demo"));return false;}
-    imported=true;resetPosition();
+    imported=true;checkpoint=-1;completed=false;respawns=0;resetPosition();
     wsprintf(mapStatus,TEXT("XML %d parts | %d skipped | %d rotated"),NB,skipped,approxRot);return true;
 }
 static int np;
@@ -489,7 +508,7 @@ static void verticalStep(){
         else {playerY=next;--verticalSpeed;}
         grounded=false;
     }
-    if(playerY<spawnY-1200)resetPosition();
+    if(playerY<spawnY-1200){++respawns;resetPosition();}
 }
 static void simulate(){
     if(keys[VK_LEFT]||keys['J']||keys['Q'])yaw=(yaw+128-sensitivity)&127;
@@ -516,11 +535,16 @@ static void simulate(){
     if(walking)walkPhase=(walkPhase+8)&127;
     else walkPhase=0;
     verticalStep();
+    for(int i=0;i<NB;++i){const Box& b=blocks[i];if(triggers[i]==HAZARD&&overlaps(b,playerX,playerZ)&&playerY<=b.y1&&playerY+PLAYER_H>=b.y0){++respawns;resetPosition();return;}}
+    for(int i=0;i<NB;++i){const Box& b=blocks[i];if(triggers[i]==NORMAL||!overlaps(b,playerX,playerZ)||playerY>b.y1||playerY+PLAYER_H<b.y0)continue;
+        if(triggers[i]==CHECKPOINT)checkpoint=i;
+        if(triggers[i]==FINISH){completed=true;finishTime=GetTickCount()-levelStart;return;}
+    }
 }
 static void step(DWORD now){
     DWORD elapsed=now-lastStep;lastStep=now;
     simAccum+=elapsed>132?132:elapsed;
-    while(simAccum>=SIM_MS){simulate();simAccum-=SIM_MS;}
+    while(simAccum>=SIM_MS&&!completed){simulate();simAccum-=SIM_MS;}
 }
 static bool appPath(TCHAR* out,const TCHAR* suffix){
     if(!baseDir[0]||lstrlen(baseDir)+lstrlen(suffix)>=MAX_PATH)return false;
@@ -626,7 +650,7 @@ static void setScreen(HWND hwnd,Screen next){
     updateMusic();InvalidateRect(hwnd,NULL,FALSE);
 }
 static void settings(HWND hwnd,Screen back){settingsBack=back;setScreen(hwnd,SETTINGS);}
-static int countRows(){switch(screen){case MAIN:return 3;case MAPS:return mapCount;case SETTINGS:return 7;case PAUSE:return 4;default:return 0;}}
+static int countRows(){switch(screen){case COMPLETE:return 2;case MAIN:return 3;case MAPS:return mapCount;case SETTINGS:return 7;case PAUSE:return 4;default:return 0;}}
 static void moveSelection(HWND hwnd,int delta){
     int count=countRows();if(!count)return;selection=(selection+delta+count)%count;
     if(screen==MAPS){if(selection<mapScroll)mapScroll=selection;if(selection>=mapScroll+shownRows&&shownRows>0)mapScroll=selection-shownRows+1;}
@@ -637,10 +661,10 @@ static void startMap(HWND hwnd,int index){
     else if(!loadPlace(mapPaths[index])){
         MessageBox(hwnd,mapStatus,TEXT("BrainBlox - Map not loaded"),MB_OK);return;
     }
-    setScreen(hwnd,GAME);
+    levelStart=GetTickCount();setScreen(hwnd,GAME);
 }
 static void back(HWND hwnd){
-    switch(screen){case GAME:setScreen(hwnd,PAUSE);break;case PAUSE:setScreen(hwnd,GAME);break;
+    switch(screen){case COMPLETE:setScreen(hwnd,MAPS);break;case GAME:setScreen(hwnd,PAUSE);break;case PAUSE:setScreen(hwnd,GAME);break;
     case SETTINGS:saveSettings();setScreen(hwnd,settingsBack);break;case MAPS:setScreen(hwnd,MAIN);break;
     case MAIN:setScreen(hwnd,TITLE);break;case TITLE:DestroyWindow(hwnd);break;}
 }
@@ -648,6 +672,7 @@ static void activate(HWND hwnd,int dir=1){
     if(screen==TITLE){setScreen(hwnd,MAIN);return;}
     if(screen==MAIN){if(selection==0){findMaps();setScreen(hwnd,MAPS);}else if(selection==1)settings(hwnd,MAIN);else DestroyWindow(hwnd);}
     else if(screen==MAPS)startMap(hwnd,selection);
+    else if(screen==COMPLETE){if(selection==0){findMaps();setScreen(hwnd,MAPS);}else setScreen(hwnd,MAIN);}
     else if(screen==PAUSE){
         if(selection==0)setScreen(hwnd,GAME);else if(selection==1){resetPosition();setScreen(hwnd,GAME);}
         else if(selection==2)settings(hwnd,PAUSE);else setScreen(hwnd,MAIN);
@@ -681,10 +706,11 @@ static void drawMenu(HDC dc,const RECT& r){
         RECT mid={0,h/2-35,w,h/2+5};labelAt(dc,TEXT("Sharp Brain Edition"),mid,RGB(45,55,70),DT_CENTER);
         RECT prompt={w/5,h/2+15,w*4/5,h/2+48};rectColor(dc,prompt,RGB(245,245,245));
         labelAt(dc,TEXT("Press ENTER to start"),prompt,RGB(20,40,65),DT_CENTER);
-        RECT footer={0,h-28,w,h};labelAt(dc,TEXT("V9  |  Offline edition"),footer,RGB(70,70,70),DT_CENTER);
+        RECT footer={0,h-28,w,h};labelAt(dc,TEXT("V10  |  Offline edition"),footer,RGB(70,70,70),DT_CENTER);
         shownRows=0;return;
     }
-    const TCHAR* heading=screen==MAIN?TEXT("Main menu"):screen==MAPS?TEXT("Select a map"):screen==PAUSE?TEXT("Paused"):TEXT("Settings");
+    TCHAR finishHeading[80];wsprintf(finishHeading,TEXT("Level complete! %d sec | %d respawns"),(int)(finishTime/1000),respawns);
+    const TCHAR* heading=screen==COMPLETE?finishHeading:screen==MAIN?TEXT("Main menu"):screen==MAPS?TEXT("Select a map"):screen==PAUSE?TEXT("Paused"):TEXT("Settings");
     RECT sub={0,40,w,63};labelAt(dc,heading,sub,RGB(30,40,55),DT_CENTER);
     int count=countRows(),rowH=hi(18,lo(29,(h-86)/hi(1,lo(count,7))));
     shownRows=lo(7,hi(1,(h-86)/rowH));if(screen!=MAPS)shownRows=lo(shownRows,count);
@@ -696,6 +722,7 @@ static void drawMenu(HDC dc,const RECT& r){
         rectColor(dc,rr,item==selection?RGB(48,94,153):RGB(244,244,244));
         TCHAR txt[MAX_PATH+40]={};
         if(screen==MAPS)lstrcpy(txt,mapNames[item]);
+        else if(screen==COMPLETE){lstrcpy(txt,item==0?TEXT("Select another map"):TEXT("Main menu"));}
         else if(screen==MAIN){const TCHAR* x[]={TEXT("Play"),TEXT("Settings"),TEXT("Exit")};lstrcpy(txt,x[item]);}
         else if(screen==PAUSE){const TCHAR* x[]={TEXT("Resume"),TEXT("Respawn"),TEXT("Settings"),TEXT("Return to main menu")};lstrcpy(txt,x[item]);}
         else switch(item){
@@ -719,11 +746,11 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         if(!memdc)return -1;
         initPath();readSettings();initAudio();
         LOGFONT lf={};lf.lfHeight=-27;lf.lfWeight=FW_BOLD;lstrcpy(lf.lfFaceName,TEXT("Tahoma"));titleFont=CreateFontIndirect(&lf);
-        if(!layout(hwnd)){MessageBox(hwnd,TEXT("RGB565 bitmap allocation failed"),TEXT("BrainBlox V9.2"),MB_OK);return -1;}
+        if(!layout(hwnd)){MessageBox(hwnd,TEXT("RGB565 bitmap allocation failed"),TEXT("BrainBlox V10"),MB_OK);return -1;}
         loadDemo();setScreen(hwnd,TITLE);return 0;
     }
     case WM_SIZE:if(memdc)layout(hwnd);InvalidateRect(hwnd,NULL,FALSE);return 0;
-    case WM_TIMER:if(screen==GAME){step(GetTickCount());dirty=true;InvalidateRect(hwnd,&viewRect,FALSE);}return 0;
+    case WM_TIMER:if(screen==GAME){step(GetTickCount());if(completed){setScreen(hwnd,COMPLETE);return 0;}dirty=true;InvalidateRect(hwnd,&viewRect,FALSE);}return 0;
     case WM_ERASEBKGND:return 1;
     case WM_PAINT:{
         PAINTSTRUCT ps;HDC dc=BeginPaint(hwnd,&ps);RECT r,hit;GetClientRect(hwnd,&r);
@@ -749,7 +776,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
             labelAt(dc,TEXT("Menu"),modeRect,RGB(20,30,45),DT_CENTER);labelAt(dc,TEXT("Jump"),exitRect,RGB(20,30,45),DT_CENTER);
             RECT middle={110,0,hi(110,r.right-90),24};TCHAR line[100];
             if(showFPS)wsprintf(line,TEXT("%d FPS | R%d U%d B%d ms"),fps,rAvg,uAvg,bAvg);
-            else lstrcpy(line,TEXT("BrainBlox"));
+            else lstrcpy(line,checkpoint>=0?TEXT("Checkpoint saved"):TEXT("BrainBlox"));
             labelAt(dc,line,middle,RGB(20,30,45),DT_CENTER);
         }
         EndPaint(hwnd,&ps);if(statsChanged)InvalidateRect(hwnd,&statusRect,FALSE);return 0;
@@ -771,7 +798,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         if(first&&wp=='F'){uncapped=!uncapped;KillTimer(hwnd,1);SetTimer(hwnd,1,uncapped?10:33,NULL);saveSettings();resetStats();}
         if(first&&(wp==VK_SPACE||wp==VK_RETURN))jumpPending=true;
         if(first&&wp=='C')firstPerson=!firstPerson;
-        if(first&&wp=='R')resetPosition();
+        if(first&&wp=='R'){++respawns;resetPosition();}
         if(first&&wp=='T'){findMaps();setScreen(hwnd,MAPS);}
         if(first&&wp=='H'){showFPS=!showFPS;saveSettings();InvalidateRect(hwnd,&statusRect,FALSE);}
         return 0;
@@ -796,7 +823,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
 int WINAPI WinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int){
     WNDCLASS wc={};wc.hInstance=instance;wc.lpszClassName=TEXT("BrainBloxCEProbe");wc.lpfnWndProc=proc;wc.hCursor=LoadCursor(NULL,IDC_ARROW);
     if(!RegisterClass(&wc))return 1;
-    HWND hwnd=CreateWindowEx(0,wc.lpszClassName,TEXT("BrainBlox V9.2"),WS_POPUP,0,0,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN),NULL,NULL,instance,NULL);
+    HWND hwnd=CreateWindowEx(0,wc.lpszClassName,TEXT("BrainBlox V10"),WS_POPUP,0,0,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN),NULL,NULL,instance,NULL);
     if(!hwnd)return 2;ShowWindow(hwnd,SW_SHOW);SetForegroundWindow(hwnd);SetFocus(hwnd);UpdateWindow(hwnd);
     MSG m={};while(GetMessage(&m,NULL,0,0)>0){TranslateMessage(&m);DispatchMessage(&m);}return (int)m.wParam;
 }
