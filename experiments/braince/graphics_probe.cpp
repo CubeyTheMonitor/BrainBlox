@@ -61,7 +61,7 @@ static const uint16_t palette[]={0xff66,0x0b56,0xa5e8,0xffff,0x18c6,0xf800,0x07e
 static const TCHAR* colorNames[]={TEXT("Yellow"),TEXT("Classic blue"),TEXT("Lime"),TEXT("White"),TEXT("Black"),TEXT("Red"),TEXT("Green"),TEXT("Blue"),TEXT("Pink"),TEXT("Cyan"),TEXT("Orange"),TEXT("Gray"),TEXT("Purple"),TEXT("Tan"),TEXT("Brown"),TEXT("Teal")};
 static int avatarColors[6]={0,1,0,0,2,2},preset=0;
 static int accessory=0;
-static const TCHAR* accessoryNames[]={TEXT("None"),TEXT("Top hat"),TEXT("Baseball cap"),TEXT("Headphones"),TEXT("Sunglasses"),TEXT("Cardboard box"),TEXT("Traffic cone"),TEXT("Bucket"),TEXT("Crown"),TEXT("Antenna"),TEXT("Digital visor"),TEXT("Mechanical backpack"),TEXT("Robot head")};
+static const TCHAR* accessoryNames[]={TEXT("None"),TEXT("Top hat"),TEXT("Baseball cap"),TEXT("Headphones"),TEXT("Sunglasses"),TEXT("Cardboard box"),TEXT("Traffic cone"),TEXT("Bucket"),TEXT("Crown"),TEXT("Antenna"),TEXT("Digital visor"),TEXT("Mechanical backpack"),TEXT("Monitor head")};
 static const int presets[4][6]={{0,1,0,0,2,2},{3,4,3,3,4,4},{10,11,10,10,11,11},{9,12,9,9,7,7}};
 static const TCHAR* presetNames[]={TEXT("Classic"),TEXT("Monochrome"),TEXT("Explorer"),TEXT("Cyber")};
 static uint16_t shade(uint16_t c,int light){
@@ -427,7 +427,7 @@ static void addAccessory(){
     case 9: accessoryBox(-2,48,-2,2,51,2,metal);accessoryBox(-1,51,-1,1,60,1,metal);accessoryBox(-2,60,-2,2,64,2,red);break;
     case 10: accessoryBox(-7,40,6,7,47,8,dark);accessoryBox(-5,42,8,5,45,9,cyan);break;
     case 11: accessoryBox(-7,20,-11,7,35,-5,metal);accessoryBox(-5,23,-13,5,32,-11,dark);accessoryBox(-3,25,-14,3,28,-13,cyan);break;
-    case 12: accessoryBox(-7,35,-7,7,49,7,metal);accessoryBox(-6,40,7,6,47,8,dark);accessoryBox(-5,42,8,-2,45,9,cyan);accessoryBox(2,42,8,5,45,9,cyan);break;
+    case 12: accessoryBox(-9,35,-8,9,51,8,metal);accessoryBox(-8,37,8,8,49,9,dark);accessoryBox(-5,42,9,-2,46,10,rgb(100,245,130));accessoryBox(2,42,9,5,46,10,rgb(100,245,130));accessoryBox(-2,39,9,2,40,10,rgb(100,245,130));break;
     }
 }
 static void addAvatar(){
@@ -745,9 +745,10 @@ static void rectColor(HDC dc,const RECT& r,COLORREF color){
 static void labelAt(HDC dc,const TCHAR* text,RECT r,COLORREF color,UINT flags){
     SetBkMode(dc,TRANSPARENT);SetTextColor(dc,color);DrawText(dc,text,-1,&r,flags|DT_SINGLELINE|DT_VCENTER);
 }
+static int previewYaw=8;
 static void drawAvatarMenu(HDC dc,int w,int h){
-    RECT sub={0,40,w,62};labelAt(dc,TEXT("Avatar editor"),sub,RGB(30,40,55),DT_CENTER);
-    int split=w*3/5,rowH=hi(14,lo(25,(h-83)/8));
+    RECT sub={0,40,w,62};labelAt(dc,TEXT("Avatar editor"),sub,RGB(255,255,255),DT_CENTER);
+    int split=w*11/20,rowH=hi(14,lo(34,(h-83)/9));
     shownRows=lo(8,hi(1,(h-83)/rowH));
     if(selection<mapScroll)mapScroll=selection;
     if(selection>=mapScroll+shownRows)mapScroll=selection-shownRows+1;
@@ -765,11 +766,13 @@ static void drawAvatarMenu(HDC dc,int w,int h){
     int cx=camX,cy0=camY,cz=camZ;bool walk=walking;
     int oldsy=sy,oldcy=cy,oldsp=spitch,oldcp=cpitch;
     if(!spanRecip[1])for(int i=1;i<=MAX_W;++i)spanRecip[i]=65536u/i;
-    W=lo(160,w-split-8)&~1;H=lo(160,h-85);
+    W=(w-split-12)&~1;H=h-85;W=lo(W,MAX_W);H=lo(H,MAX_H);
     if(W>=32&&H>=32){
         playerX=playerY=playerZ=0;playerYaw=0;walking=false;
-        camX=70;camY=42;camZ=95;sy=-609;cy=-822;spitch=100;cpitch=1019;
-        for(int i=0;i<W*H;++i)pixels[i]=rgb(180,195,210);
+        int distance=hi(44,(W*5/8)*75/hi(1,H*4/5));
+        sy=-sin128[previewYaw&127];cy=-sin128[(previewYaw+32)&127];
+        camX=-distance*sy/1024;camZ=-distance*cy/1024;camY=31;spitch=0;cpitch=1024;
+        for(int i=0;i<W*H;++i)pixels[i]=rgb(24,68,115);
         memset(zbuffer,0,W*H*sizeof(uint16_t));np=0;addAvatar();
         for(int i=0;i<np;++i)drawPoly(polys[i]);
         struct Info{BITMAPINFOHEADER header;DWORD masks[3];} bi={};
@@ -779,26 +782,34 @@ static void drawAvatarMenu(HDC dc,int w,int h){
     }
     W=oldW;H=oldH;playerX=px;playerY=py;playerZ=pz;playerYaw=pa;walkPhase=wp;walking=walk;
     camX=cx;camY=cy0;camZ=cz;sy=oldsy;cy=oldcy;spitch=oldsp;cpitch=oldcp;
-    RECT foot={0,h-21,w,h};labelAt(dc,TEXT("Up/down: part   Left/right or Enter: color"),foot,RGB(50,55,65),DT_CENTER);
+    RECT foot={0,h-21,w,h};labelAt(dc,TEXT("Up/down: part   Left/right: change   Q/E: rotate"),foot,RGB(220,235,250),DT_CENTER);
 }
 static void drawMenu(HDC dc,const RECT& r){
     int w=r.right,h=r.bottom;
-    rectColor(dc,r,RGB(214,218,222));
-    RECT header={0,0,w,40};rectColor(dc,header,RGB(67,87,113));
+    rectColor(dc,r,RGB(18,55,99));
+    RECT header={0,0,w,40};rectColor(dc,header,RGB(13,39,73));
     HGDIOBJ old=titleFont?SelectObject(dc,titleFont):NULL;
     labelAt(dc,TEXT("BRAINBLOX"),header,RGB(255,255,255),DT_CENTER);
     if(old)SelectObject(dc,old);
     if(screen==AVATAR){drawAvatarMenu(dc,w,h);return;}
+    if(screen==MAIN){
+        const TCHAR* tabs[]={TEXT("Play"),TEXT("Avatar"),TEXT("Settings"),TEXT("Exit")};
+        for(int i=0;i<4;++i){RECT t={8+i*(w-16)/4,48,8+(i+1)*(w-16)/4-3,82};menuRows[i]=t;rectColor(dc,t,i==selection?RGB(235,245,255):RGB(32,86,145));labelAt(dc,tabs[i],t,i==selection?RGB(15,49,91):RGB(255,255,255),DT_CENTER);}
+        shownRows=4;RECT hero={12,94,w-12,h-32};rectColor(dc,hero,RGB(26,76,133));
+        const TCHAR* desc[]={TEXT("Explore your worlds"),TEXT("Customize your character"),TEXT("Configure BrainBlox"),TEXT("Return to Sharp Brain")};
+        RECT mid=hero;mid.bottom=mid.top+(hero.bottom-hero.top)/2;HGDIOBJ prev=titleFont?SelectObject(dc,titleFont):NULL;labelAt(dc,tabs[selection],mid,RGB(255,255,255),DT_CENTER);if(prev)SelectObject(dc,prev);mid.top=mid.bottom;mid.bottom=hero.bottom;labelAt(dc,desc[selection],mid,RGB(220,235,250),DT_CENTER);
+        RECT foot={0,h-25,w,h};labelAt(dc,TEXT("Left/right: navigate   Enter: select"),foot,RGB(255,255,255),DT_CENTER);return;
+    }
     if(screen==TITLE){
-        RECT mid={0,h/2-35,w,h/2+5};labelAt(dc,TEXT("Sharp Brain Edition"),mid,RGB(45,55,70),DT_CENTER);
+        RECT mid={0,h/2-35,w,h/2+5};labelAt(dc,TEXT("Sharp Brain Edition"),mid,RGB(255,255,255),DT_CENTER);
         RECT prompt={w/5,h/2+15,w*4/5,h/2+48};rectColor(dc,prompt,RGB(245,245,245));
         labelAt(dc,TEXT("Press ENTER to start"),prompt,RGB(20,40,65),DT_CENTER);
-        RECT footer={0,h-28,w,h};labelAt(dc,TEXT("V11.1  |  Offline edition"),footer,RGB(70,70,70),DT_CENTER);
+        RECT footer={0,h-28,w,h};labelAt(dc,TEXT("V11.2  |  Offline edition"),footer,RGB(220,235,250),DT_CENTER);
         shownRows=0;return;
     }
     TCHAR finishHeading[80];wsprintf(finishHeading,TEXT("Level complete! %d sec | %d respawns"),(int)(finishTime/1000),respawns);
     const TCHAR* heading=screen==COMPLETE?finishHeading:screen==MAIN?TEXT("Main menu"):screen==MAPS?TEXT("Select a map"):screen==PAUSE?TEXT("Paused"):TEXT("Settings");
-    RECT sub={0,40,w,63};labelAt(dc,heading,sub,RGB(30,40,55),DT_CENTER);
+    RECT sub={0,40,w,63};labelAt(dc,heading,sub,RGB(255,255,255),DT_CENTER);
     int count=countRows(),rowH=hi(18,lo(29,(h-86)/hi(1,lo(count,7))));
     shownRows=lo(7,hi(1,(h-86)/rowH));if(screen!=MAPS)shownRows=lo(shownRows,count);
     if(screen==MAPS){if(selection<mapScroll)mapScroll=selection;if(selection>=mapScroll+shownRows)mapScroll=selection-shownRows+1;}
@@ -824,7 +835,7 @@ static void drawMenu(HDC dc,const RECT& r){
         rr.left+=8;labelAt(dc,txt,rr,item==selection?RGB(255,255,255):RGB(25,35,50),DT_LEFT);
     }
     RECT foot={4,h-21,w-4,h};
-    labelAt(dc,screen==SETTINGS?audioStatus:TEXT("Arrows: select   Enter: confirm   Esc: back"),foot,RGB(50,55,65),DT_CENTER);
+    labelAt(dc,screen==SETTINGS?audioStatus:TEXT("Arrows: select   Enter: confirm   Esc: back"),foot,RGB(220,235,250),DT_CENTER);
 }
 static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     switch(msg){
@@ -833,7 +844,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         if(!memdc)return -1;
         initPath();readSettings();readAvatar();initAudio();
         LOGFONT lf={};lf.lfHeight=-27;lf.lfWeight=FW_BOLD;lstrcpy(lf.lfFaceName,TEXT("Tahoma"));titleFont=CreateFontIndirect(&lf);
-        if(!layout(hwnd)){MessageBox(hwnd,TEXT("RGB565 bitmap allocation failed"),TEXT("BrainBlox V11.1"),MB_OK);return -1;}
+        if(!layout(hwnd)){MessageBox(hwnd,TEXT("RGB565 bitmap allocation failed"),TEXT("BrainBlox V11.2"),MB_OK);return -1;}
         loadDemo();setScreen(hwnd,TITLE);return 0;
     }
     case WM_SIZE:if(memdc)layout(hwnd);InvalidateRect(hwnd,NULL,FALSE);return 0;
@@ -871,6 +882,8 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     case WM_KEYDOWN:{
         if(wp==VK_RETURN||wp==VK_SPACE){if(menuEnterHeld)return 0;menuEnterHeld=true;}
         if(screen!=GAME){
+            if(screen==AVATAR&&(wp=='Q'||wp=='E')){previewYaw=(previewYaw+(wp=='Q'?120:8))&127;InvalidateRect(hwnd,NULL,FALSE);return 0;}
+            if(screen==MAIN&&(wp==VK_LEFT||wp==VK_RIGHT)){moveSelection(hwnd,wp==VK_LEFT?-1:1);return 0;}
             if(wp==VK_ESCAPE||wp==VK_BACK){back(hwnd);return 0;}
             if(screen==TITLE){if(wp==VK_RETURN||wp==VK_SPACE)activate(hwnd);return 0;}
             if(wp==VK_UP||wp=='I'||wp=='W')moveSelection(hwnd,-1);
@@ -910,7 +923,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
 int WINAPI WinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int){
     WNDCLASS wc={};wc.hInstance=instance;wc.lpszClassName=TEXT("BrainBloxCEProbe");wc.lpfnWndProc=proc;wc.hCursor=LoadCursor(NULL,IDC_ARROW);
     if(!RegisterClass(&wc))return 1;
-    HWND hwnd=CreateWindowEx(0,wc.lpszClassName,TEXT("BrainBlox V11.1"),WS_POPUP,0,0,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN),NULL,NULL,instance,NULL);
+    HWND hwnd=CreateWindowEx(0,wc.lpszClassName,TEXT("BrainBlox V11.2"),WS_POPUP,0,0,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN),NULL,NULL,instance,NULL);
     if(!hwnd)return 2;ShowWindow(hwnd,SW_SHOW);SetForegroundWindow(hwnd);SetFocus(hwnd);UpdateWindow(hwnd);
     MSG m={};while(GetMessage(&m,NULL,0,0)>0){TranslateMessage(&m);DispatchMessage(&m);}return (int)m.wParam;
 }
