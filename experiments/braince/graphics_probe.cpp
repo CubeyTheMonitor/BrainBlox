@@ -1,4 +1,4 @@
-// Independent BrainBlox CE V8 fullscreen and menus.
+// Independent BrainBlox CE V9 depth rendering and movement.
 // No OpenBLOX assets or engine code; standard GDI only.
 #define UNICODE
 #define _UNICODE
@@ -13,7 +13,7 @@
 static const int MAX_W=800,MAX_H=480,NEAR_Z=12;
 static int OW=256,OH=192,mode=1,W=128,H=96;
 static const int scales[]={33,50,67,100};
-static uint16_t pixels[MAX_W*MAX_H];
+static uint16_t pixels[MAX_W*MAX_H], zbuffer[MAX_W*MAX_H];
 static int xmap[MAX_W],ymap[MAX_H];
 enum Screen { TITLE, MAIN, MAPS, SETTINGS, PAUSE, GAME };
 static Screen screen=TITLE,settingsBack=MAIN;
@@ -60,8 +60,8 @@ static uint16_t shade(uint16_t c,int light){
     return (uint16_t)((((c>>11)*light/256)<<11)|((((c>>5)&63)*light/256)<<5)|((c&31)*light/256));
 }
 struct V {int x,y,z;};
-struct P {int x,y;};
-struct Box {int x0,y0,z0,x1,y1,z1;uint16_t c;};
+struct P {int x,y,q;};
+struct Box {int x0,y0,z0,x1,y1,z1;uint16_t c;bool nonSolid;};
 static const Box demoBlocks[]={
     {-95,0,-40,-42,44,15,0xf945},{38,0,5,95,68,65,0x24bf},
     {-30,0,85,30,22,145,0xffc0},{-30,22,104,30,44,145,0xfcc0},
@@ -72,6 +72,8 @@ static const Box demoBlocks[]={
     {-165,0,-110,-135,75,-80,0x07e0},{130,0,-90,163,38,-55,0xf81f}
 };
 static Box blocks[MAX_BOXES];
+static V rotatedVerts[MAX_BOXES][8];
+static bool hasRotation[MAX_BOXES], hidden[MAX_BOXES];
 static int NB=0;
 static TCHAR mapStatus[100]=TEXT("Built-in map");
 struct Poly {P p[5];int n,depth;uint16_t color;};
@@ -80,7 +82,7 @@ static Poly polys[(MAX_BOXES+6)*6];
 struct PartData {
     int depth;bool workspace,part,spawn,hasPos,hasSize;
     double pos[3],size[3],rot[9],transparency;
-    int brick;unsigned long color;bool hasColor;
+    int brick;unsigned long color;bool hasColor,nonSolid;
 };
 static bool same(const char* a,const char* b){return strcmp(a,b)==0;}
 static bool attr(const char* p,const char* end,const char* name,char* out,int cap){
@@ -114,7 +116,7 @@ static uint16_t brickColor(int id){
 static bool finiteValue(double v){return v>=-1500&&v<=1500;}
 static void finishPart(const PartData& p,bool& gotSpawn){
     if(!p.part||!p.workspace)return;
-    if(!p.hasPos||!p.hasSize||p.transparency>=0.99||NB>=MAX_BOXES){++skipped;return;}
+    if(!p.hasPos||!p.hasSize||(p.transparency>=0.99&&p.nonSolid)||NB>=MAX_BOXES){++skipped;return;}
     double half[3]={};bool rotated=false;
     for(int i=0;i<3;++i){
         if(!finiteValue(p.pos[i])||!(p.size[i]>0&&p.size[i]<=1500)){++skipped;return;}
@@ -127,8 +129,17 @@ static void finishPart(const PartData& p,bool& gotSpawn){
     int low[3],high[3];
     for(int i=0;i<3;++i){int center=(int)(p.pos[i]*8);int radius=hi(1,(int)ceil(half[i]));low[i]=center-radius;high[i]=center+radius;}
     uint16_t c=p.hasColor?rgb((p.color>>16)&255,(p.color>>8)&255,p.color&255):brickColor(p.brick);
-    blocks[NB++]={low[0],low[1],low[2],high[0],high[1],high[2],c};
-    if(rotated)++approxRot;
+    int index=NB++;
+    blocks[index]={low[0],low[1],low[2],high[0],high[1],high[2],c,p.nonSolid};
+    hidden[index]=p.transparency>=0.99;hasRotation[index]=rotated;
+    if(rotated){
+        ++approxRot;
+        for(int k=0;k<8;++k){
+            double local[3]={((k==1||k==2||k==5||k==6)?1:-1)*p.size[0]*4,((k==2||k==3||k==6||k==7)?1:-1)*p.size[1]*4,(k>=4?1:-1)*p.size[2]*4};
+            int v[3];for(int i=0;i<3;++i){double x=p.pos[i]*8;for(int j=0;j<3;++j)x+=p.rot[i*3+j]*local[j];v[i]=(int)(x+(x>=0?0.5:-0.5));}
+            rotatedVerts[index][k]={v[0],v[1],v[2]};
+        }
+    }
     if(p.spawn&&!gotSpawn){spawnX=(low[0]+high[0])/2;spawnZ=(low[2]+high[2])/2;spawnY=high[1]+58;gotSpawn=true;}
 }
 static bool parsePlace(const char* xml){
@@ -169,6 +180,7 @@ static bool parsePlace(const char* xml){
                 property[0]=0;attr(ne,e,"name",property,sizeof(property));propertyDepth=depth;
                 const char* v=e+1;char* end=NULL;
                 if(same(property,"BrickColor")){long x=strtol(v,&end,10);if(end!=v&&x>=0&&x<10000)t.brick=(int)x;}
+                if(same(property,"CanCollide")){while(isspace((unsigned char)*v))++v;t.nonSolid=!strncmp(v,"false",5)||*v=='0';}
                 if(same(property,"Transparency")){double x=strtod(v,&end);if(end!=v)t.transparency=x;}
                 if(same(property,"Color3uint8")||same(property,"Color")){unsigned long x=strtoul(v,&end,10);if(end!=v){t.color=x;t.hasColor=true;}}
             }else if(propertyDepth&&depth==propertyDepth+1){
@@ -191,13 +203,14 @@ static bool parsePlace(const char* xml){
         // Prefer a broad, thin floor near the origin when no spawn exists.
         int best=-1;long bestArea=0;
         for(int i=0;i<NB;++i){const Box& b=blocks[i];int x=b.x1-b.x0,z=b.z1-b.z0,y=b.y1-b.y0;long area=(long)x*z;
-            if(y<=32&&x>=64&&z>=64&&area>bestArea){best=i;bestArea=area;}}
+            if(!b.nonSolid&&y<=32&&x>=64&&z>=64&&area>bestArea){best=i;bestArea=area;}}
         if(best>=0){const Box& b=blocks[best];spawnX=(b.x0+b.x1)/2;spawnZ=(b.z0+b.z1)/2;spawnY=b.y1+58;}
         else {spawnX=blocks[0].x0-40;spawnZ=blocks[0].z0-100;spawnY=blocks[0].y0+58;}
     }return true;
 }
 static void resetPosition(){playerX=spawnX;playerY=spawnY-58;playerZ=spawnZ;playerYaw=yaw=0;pitch=10;verticalSpeed=0;grounded=false;jumpPending=false;walking=false;walkPhase=0;moveRemX=moveRemZ=0;}
 static void loadDemo(){
+    memset(hasRotation,0,sizeof(hasRotation));memset(hidden,0,sizeof(hidden));
     NB=sizeof(demoBlocks)/sizeof(demoBlocks[0]);memcpy(blocks,demoBlocks,sizeof(demoBlocks));
     imported=false;spawnX=0;spawnY=58;spawnZ=-190;resetPosition();
 }
@@ -241,7 +254,7 @@ static bool project(const V* world,uint16_t color,Poly& out){
     int minx=100000,maxx=-100000,miny=100000,maxy=-100000;
     for(int i=0;i<n;++i){
         V v=clipped[i];
-        P p={W/2+v.x*focal/v.z,H/2-v.y*focal/v.z};
+        P p={W/2+v.x*focal/v.z,H/2-v.y*focal/v.z,(int)(786420/v.z)};
         out.p[i]=p;depth+=v.z;
         minx=lo(minx,p.x);maxx=hi(maxx,p.x);miny=lo(miny,p.y);maxy=hi(maxy,p.y);
     }
@@ -254,16 +267,24 @@ static void drawPoly(const Poly& p){
     for(int i=0;i<p.n;++i){ymin=lo(ymin,p.p[i].y);ymax=hi(ymax,p.p[i].y);}
     ymin=hi(0,ymin);ymax=lo(H-1,ymax);
     for(int y=ymin;y<=ymax;++y){
-        int left=100000,right=-100000;
+        int left=100000,right=-100000,lq=0,rq=0;
         for(int i=0;i<p.n;++i){
             P a=p.p[i],b=p.p[(i+1)%p.n];
             if(a.y>b.y){P t=a;a=b;b=t;}
             if(y<a.y||y>=b.y)continue;
             int x=a.x+(int)((int64_t)(b.x-a.x)*(y-a.y)/(b.y-a.y));
-            left=lo(left,x);right=hi(right,x);
+            int q=a.q+(int)((int64_t)(b.q-a.q)*(y-a.y)/(b.y-a.y));
+            if(x<left){left=x;lq=q;}if(x>right){right=x;rq=q;}
         }
-        left=hi(0,left);right=lo(W-1,right);
-        if(left<=right){uint16_t* dst=pixels+y*W+left;for(int x=left;x<=right;++x)*dst++=p.color;}
+        if(left>right||right<0||left>=W)continue;
+        int start=hi(0,left),end=lo(W-1,right);
+        int dq=right>left?(rq-lq)*256/(right-left):0;
+        int q=lq*256+dq*(start-left);
+        uint16_t* dst=pixels+y*W+start;uint16_t* z=zbuffer+y*W+start;
+        for(int x=start;x<=end;++x,q+=dq,++dst,++z){
+            unsigned depth=(unsigned)clamp(q>>8,1,65535);
+            if(depth>=*z){*z=(uint16_t)depth;*dst=p.color;}
+        }
     }
 }
 static void face(const V* v,uint16_t c){
@@ -283,7 +304,7 @@ static void addBox(const Box& b){
 static bool cameraBlocked(int x,int y,int z){
     if(!imported&&y<3)return true;
     for(int i=0;i<NB;++i){const Box& b=blocks[i];
-        if(x>b.x0-3&&x<b.x1+3&&y>b.y0-3&&y<b.y1+3&&z>b.z0-3&&z<b.z1+3)return true;
+        if(!b.nonSolid&&x>b.x0-3&&x<b.x1+3&&y>b.y0-3&&y<b.y1+3&&z>b.z0-3&&z<b.z1+3)return true;
     }return false;
 }
 static bool drawAvatar;
@@ -332,7 +353,13 @@ static void addAvatar(){
     avatarBox(8,18,-4,15,36,4,36,swing,skin);
     avatarBox(-6,36,-6,6,48,6,36,0,skin);
 }
+static void addRotated(int index){
+    static const int ids[6][4]={{0,3,2,1},{4,5,6,7},{0,4,7,3},{1,2,6,5},{0,1,5,4},{3,7,6,2}};
+    static const int lights[6]={210,180,155,185,110,256};
+    for(int f=0;f<6;++f){V q[4];for(int j=0;j<4;++j)q[j]=rotatedVerts[index][ids[f][j]];face(q,shade(blocks[index].c,lights[f]));}
+}
 static void render(){
+    memset(zbuffer,0,W*H*sizeof(uint16_t));
     updateCamera();
     uint16_t sky=rgb(135,190,235),ground=rgb(101,156,73);
     int horizon=clamp(H/2-(W*5/8)*spitch/cpitch,0,H);
@@ -343,10 +370,8 @@ static void render(){
         Poly p;
         if(project(v,((x/80+z/80)&1)?rgb(98,151,70):rgb(111,166,80),p))drawPoly(p);
     }
-    np=0;for(int i=0;i<NB;++i)addBox(blocks[i]);
+    np=0;for(int i=0;i<NB;++i){if(hidden[i])continue;if(hasRotation[i])addRotated(i);else addBox(blocks[i]);}
     if(drawAvatar)addAvatar();
-    // Painter sorting is sufficient for this prototype, not a general depth buffer.
-    for(int i=1;i<np;++i){Poly p=polys[i];int j=i;while(j&&polys[j-1].depth<p.depth){polys[j]=polys[j-1];--j;}polys[j]=p;}
     for(int i=0;i<np;++i)drawPoly(polys[i]);
 }
 static void setMode(int m){
@@ -374,7 +399,7 @@ static bool overlaps(const Box& b,int x,int z){
 static bool freeAt(int x,int y,int z){
     if(imported&&(x<spawnX-3000||x>spawnX+3000||z<spawnZ-3000||z>spawnZ+3000))return false;
     for(int i=0;i<NB;++i){const Box& b=blocks[i];
-        if(b.y0<y+PLAYER_H&&b.y1>y&&overlaps(b,x,z))return false;
+        if(!b.nonSolid&&b.y0<y+PLAYER_H&&b.y1>y&&overlaps(b,x,z))return false;
     }return true;
 }
 static void verticalStep(){
@@ -386,14 +411,14 @@ static void verticalStep(){
         int floor=-100000;
         if(!imported&&playerX>-480&&playerX<480&&playerZ>-480&&playerZ<480&&oldY>=0&&next<=0)floor=0;
         for(int i=0;i<NB;++i){const Box& b=blocks[i];
-            if(overlaps(b,playerX,playerZ)&&oldY>=b.y1&&next<=b.y1)floor=hi(floor,b.y1);
+            if(!b.nonSolid&&overlaps(b,playerX,playerZ)&&oldY>=b.y1&&next<=b.y1)floor=hi(floor,b.y1);
         }
         if(floor!=-100000){playerY=floor;verticalSpeed=0;grounded=true;}
         else {playerY=next;verticalSpeed=hi(-24,verticalSpeed-1);grounded=false;}
     }else{
         int ceiling=100000;
         for(int i=0;i<NB;++i){const Box& b=blocks[i];
-            if(overlaps(b,playerX,playerZ)&&oldY+PLAYER_H<=b.y0&&next+PLAYER_H>=b.y0)ceiling=lo(ceiling,b.y0-PLAYER_H);
+            if(!b.nonSolid&&overlaps(b,playerX,playerZ)&&oldY+PLAYER_H<=b.y0&&next+PLAYER_H>=b.y0)ceiling=lo(ceiling,b.y0-PLAYER_H);
         }
         if(ceiling!=100000){playerY=ceiling;verticalSpeed=0;}
         else {playerY=next;--verticalSpeed;}
@@ -419,7 +444,8 @@ static void simulate(){
         if(freeAt(playerX+dx,playerY,playerZ))playerX+=dx;else moveRemX=0;
         if(freeAt(playerX,playerY,playerZ+dz))playerZ+=dz;else moveRemZ=0;
         int direction=f>0?(s>0?16:s<0?-16:0):f<0?(s>0?48:s<0?-48:64):(s>0?32:-32);
-        playerYaw=(yaw+direction)&127;
+        int target=(yaw+direction)&127;int delta=((target-playerYaw+192)&127)-64;
+        playerYaw=(playerYaw+clamp(delta,-7,7)+128)&127;
     }else moveRemX=moveRemZ=0;
     walking=playerX!=oldX||playerZ!=oldZ;
     if(walking)walkPhase=(walkPhase+8)&127;
@@ -526,7 +552,7 @@ static bool layout(HWND hwnd){
     }
     int x=(w-OW)/2,y=24+(h-24-OH)/2;
     viewRect={x,y,x+OW,y+OH};statusRect={0,0,w,24};
-    modeRect={0,0,65,24};exitRect={w-65,0,w,24};return true;
+    modeRect={0,0,55,24};exitRect={55,0,110,24};return true;
 }
 static void setScreen(HWND hwnd,Screen next){
     KillTimer(hwnd,1);screen=next;selection=0;mapScroll=0;
@@ -590,7 +616,7 @@ static void drawMenu(HDC dc,const RECT& r){
         RECT mid={0,h/2-35,w,h/2+5};labelAt(dc,TEXT("Sharp Brain Edition"),mid,RGB(45,55,70),DT_CENTER);
         RECT prompt={w/5,h/2+15,w*4/5,h/2+48};rectColor(dc,prompt,RGB(245,245,245));
         labelAt(dc,TEXT("Press ENTER to start"),prompt,RGB(20,40,65),DT_CENTER);
-        RECT footer={0,h-28,w,h};labelAt(dc,TEXT("V8  |  Offline edition"),footer,RGB(70,70,70),DT_CENTER);
+        RECT footer={0,h-28,w,h};labelAt(dc,TEXT("V9  |  Offline edition"),footer,RGB(70,70,70),DT_CENTER);
         shownRows=0;return;
     }
     const TCHAR* heading=screen==MAIN?TEXT("Main menu"):screen==MAPS?TEXT("Select a map"):screen==PAUSE?TEXT("Paused"):TEXT("Settings");
@@ -628,7 +654,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         if(!memdc)return -1;
         initPath();readSettings();initAudio();
         LOGFONT lf={};lf.lfHeight=-27;lf.lfWeight=FW_BOLD;lstrcpy(lf.lfFaceName,TEXT("Tahoma"));titleFont=CreateFontIndirect(&lf);
-        if(!layout(hwnd)){MessageBox(hwnd,TEXT("RGB565 bitmap allocation failed"),TEXT("BrainBlox V8"),MB_OK);return -1;}
+        if(!layout(hwnd)){MessageBox(hwnd,TEXT("RGB565 bitmap allocation failed"),TEXT("BrainBlox V9"),MB_OK);return -1;}
         loadDemo();setScreen(hwnd,TITLE);return 0;
     }
     case WM_SIZE:if(memdc)layout(hwnd);InvalidateRect(hwnd,NULL,FALSE);return 0;
@@ -656,7 +682,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         if(IntersectRect(&hit,&ps.rcPaint,&statusRect)){
             rectColor(dc,statusRect,RGB(214,218,222));
             labelAt(dc,TEXT("Menu"),modeRect,RGB(20,30,45),DT_CENTER);labelAt(dc,TEXT("Jump"),exitRect,RGB(20,30,45),DT_CENTER);
-            RECT middle={65,0,r.right-65,24};TCHAR line[100];
+            RECT middle={110,0,hi(110,r.right-90),24};TCHAR line[100];
             if(showFPS)wsprintf(line,TEXT("%d FPS | R%d U%d B%d ms"),fps,rAvg,uAvg,bAvg);
             else lstrcpy(line,TEXT("BrainBlox"));
             labelAt(dc,line,middle,RGB(20,30,45),DT_CENTER);
@@ -705,7 +731,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
 int WINAPI WinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int){
     WNDCLASS wc={};wc.hInstance=instance;wc.lpszClassName=TEXT("BrainBloxCEProbe");wc.lpfnWndProc=proc;wc.hCursor=LoadCursor(NULL,IDC_ARROW);
     if(!RegisterClass(&wc))return 1;
-    HWND hwnd=CreateWindowEx(0,wc.lpszClassName,TEXT("BrainBlox V8"),WS_POPUP,0,0,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN),NULL,NULL,instance,NULL);
+    HWND hwnd=CreateWindowEx(0,wc.lpszClassName,TEXT("BrainBlox V9"),WS_POPUP,0,0,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN),NULL,NULL,instance,NULL);
     if(!hwnd)return 2;ShowWindow(hwnd,SW_SHOW);SetForegroundWindow(hwnd);SetFocus(hwnd);UpdateWindow(hwnd);
     MSG m={};while(GetMessage(&m,NULL,0,0)>0){TranslateMessage(&m);DispatchMessage(&m);}return (int)m.wParam;
 }
