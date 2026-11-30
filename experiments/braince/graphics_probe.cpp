@@ -1,4 +1,4 @@
-// Independent BrainBlox CE V10 interactive map triggers and movement.
+// Independent BrainBlox CE V11 avatar customization.
 // No OpenBLOX assets or engine code; standard GDI only.
 #define UNICODE
 #define _UNICODE
@@ -16,7 +16,7 @@ static const int scales[]={33,50,67,100};
 alignas(4) static uint16_t pixels[MAX_W*MAX_H];
 static uint16_t zbuffer[MAX_W*MAX_H];
 static int xmap[MAX_W],ymap[MAX_H];
-enum Screen { TITLE, MAIN, MAPS, SETTINGS, PAUSE, GAME, COMPLETE };
+enum Screen { TITLE, MAIN, MAPS, SETTINGS, PAUSE, GAME, COMPLETE, AVATAR };
 static Screen screen=TITLE,settingsBack=MAIN;
 static int selection=0,mapScroll=0,sensitivity=1;
 static bool showFPS=false,musicEnabled=true,compact=false;
@@ -57,6 +57,11 @@ static int lo(int a,int b){return a<b?a:b;}
 static int hi(int a,int b){return a>b?a:b;}
 static int clamp(int a,int l,int h){return hi(l,lo(a,h));}
 static uint16_t rgb(int r,int g,int b){return (uint16_t)(((r>>3)<<11)|((g>>2)<<5)|(b>>3));}
+static const uint16_t palette[]={0xff66,0x0b56,0xa5e8,0xffff,0x18c6,0xf800,0x07e0,0x001f,0xf81f,0x07ff,0xfd20,0x8410,0x8010,0xd62c,0x8a43,0x04b0};
+static const TCHAR* colorNames[]={TEXT("Yellow"),TEXT("Classic blue"),TEXT("Lime"),TEXT("White"),TEXT("Black"),TEXT("Red"),TEXT("Green"),TEXT("Blue"),TEXT("Pink"),TEXT("Cyan"),TEXT("Orange"),TEXT("Gray"),TEXT("Purple"),TEXT("Tan"),TEXT("Brown"),TEXT("Teal")};
+static int avatarColors[6]={0,1,0,0,2,2},preset=0;
+static const int presets[4][6]={{0,1,0,0,2,2},{3,4,3,3,4,4},{10,11,10,10,11,11},{9,12,9,9,7,7}};
+static const TCHAR* presetNames[]={TEXT("Classic"),TEXT("Monochrome"),TEXT("Explorer"),TEXT("Cyber")};
 static uint16_t shade(uint16_t c,int light){
     return (uint16_t)((((c>>11)*light/256)<<11)|((((c>>5)&63)*light/256)<<5)|((c&31)*light/256));
 }
@@ -408,13 +413,13 @@ static void avatarBox(int x0,int y0,int z0,int x1,int y1,int z1,int pivotY,int s
 static void addAvatar(){
     int swing=walking?sin128[walkPhase&127]*10/1024:0;
     if(!grounded)swing=0;
-    uint16_t skin=rgb(245,205,48),shirt=rgb(13,105,172),pants=rgb(164,189,71);
-    avatarBox(-7,0,-5,0,18,5,18,swing,pants);
-    avatarBox(0,0,-5,7,18,5,18,-swing,pants);
+    uint16_t shirt=palette[avatarColors[1]];
+    avatarBox(-7,0,-5,0,18,5,18,swing,palette[avatarColors[4]]);
+    avatarBox(0,0,-5,7,18,5,18,-swing,palette[avatarColors[5]]);
     avatarBox(-8,18,-5,8,36,5,36,0,shirt);
-    avatarBox(-15,18,-4,-8,36,4,36,-swing,skin);
-    avatarBox(8,18,-4,15,36,4,36,swing,skin);
-    avatarBox(-6,36,-6,6,48,6,36,0,skin);
+    avatarBox(-15,18,-4,-8,36,4,36,-swing,palette[avatarColors[2]]);
+    avatarBox(8,18,-4,15,36,4,36,swing,palette[avatarColors[3]]);
+    avatarBox(-6,36,-6,6,48,6,36,0,palette[avatarColors[0]]);
 }
 static void addRotated(int index){
     static const int ids[6][4]={{0,3,2,1},{4,5,6,7},{0,4,7,3},{1,2,6,5},{0,1,5,4},{3,7,6,2}};
@@ -556,6 +561,22 @@ static void initPath(){
     while(n&&baseDir[n-1]!=TEXT('\\'))--n;
     if(!n){baseDir[0]=0;return;}baseDir[n]=0;
 }
+static void readAvatar(){
+    TCHAR path[MAX_PATH];if(!appPath(path,TEXT("avatar.ini")))return;
+    HANDLE f=CreateFile(path,GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);
+    if(f==INVALID_HANDLE_VALUE)return;
+    char buf[128];DWORD n=0;bool ok=ReadFile(f,buf,sizeof(buf)-1,&n,NULL);CloseHandle(f);if(!ok)return;buf[n]=0;
+    int a[6];if(sscanf(buf,"%d %d %d %d %d %d",&a[0],&a[1],&a[2],&a[3],&a[4],&a[5])==6){
+        for(int i=0;i<6;++i)avatarColors[i]=clamp(a[i],0,15);
+        preset=-1;for(int i=0;i<4;++i)if(!memcmp(avatarColors,presets[i],sizeof(a)))preset=i;
+    }
+}
+static void saveAvatar(){
+    TCHAR path[MAX_PATH];if(!appPath(path,TEXT("avatar.ini")))return;
+    HANDLE f=CreateFile(path,GENERIC_WRITE,0,NULL,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);if(f==INVALID_HANDLE_VALUE)return;
+    char buf[128];int n=sprintf(buf,"%d %d %d %d %d %d\n",avatarColors[0],avatarColors[1],avatarColors[2],avatarColors[3],avatarColors[4],avatarColors[5]);
+    DWORD written;WriteFile(f,buf,n,&written,NULL);CloseHandle(f);
+}
 static void readSettings(){
     TCHAR path[MAX_PATH];if(!appPath(path,TEXT("settings.ini")))return;
     HANDLE f=CreateFile(path,GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);
@@ -591,7 +612,7 @@ static void stopMusic(){
     musicPlaying=false;
 }
 static void updateMusic(){
-    bool wanted=musicEnabled&&(screen==TITLE||screen==MAIN||screen==MAPS||(screen==SETTINGS&&settingsBack==MAIN));
+    bool wanted=musicEnabled&&(screen==TITLE||screen==MAIN||screen==MAPS||screen==AVATAR||(screen==SETTINGS&&settingsBack==MAIN));
     if(!wanted){stopMusic();return;}
     if(musicPlaying||!audioOK)return;
     TCHAR path[MAX_PATH];if(!appPath(path,TEXT("menu.wav")))return;
@@ -650,7 +671,7 @@ static void setScreen(HWND hwnd,Screen next){
     updateMusic();InvalidateRect(hwnd,NULL,FALSE);
 }
 static void settings(HWND hwnd,Screen back){settingsBack=back;setScreen(hwnd,SETTINGS);}
-static int countRows(){switch(screen){case COMPLETE:return 2;case MAIN:return 3;case MAPS:return mapCount;case SETTINGS:return 7;case PAUSE:return 4;default:return 0;}}
+static int countRows(){switch(screen){case COMPLETE:return 2;case AVATAR:return 8;case MAIN:return 4;case MAPS:return mapCount;case SETTINGS:return 7;case PAUSE:return 4;default:return 0;}}
 static void moveSelection(HWND hwnd,int delta){
     int count=countRows();if(!count)return;selection=(selection+delta+count)%count;
     if(screen==MAPS){if(selection<mapScroll)mapScroll=selection;if(selection>=mapScroll+shownRows&&shownRows>0)mapScroll=selection-shownRows+1;}
@@ -664,13 +685,19 @@ static void startMap(HWND hwnd,int index){
     levelStart=GetTickCount();setScreen(hwnd,GAME);
 }
 static void back(HWND hwnd){
-    switch(screen){case COMPLETE:setScreen(hwnd,MAPS);break;case GAME:setScreen(hwnd,PAUSE);break;case PAUSE:setScreen(hwnd,GAME);break;
+    switch(screen){case AVATAR:saveAvatar();setScreen(hwnd,MAIN);break;case COMPLETE:setScreen(hwnd,MAPS);break;case GAME:setScreen(hwnd,PAUSE);break;case PAUSE:setScreen(hwnd,GAME);break;
     case SETTINGS:saveSettings();setScreen(hwnd,settingsBack);break;case MAPS:setScreen(hwnd,MAIN);break;
     case MAIN:setScreen(hwnd,TITLE);break;case TITLE:DestroyWindow(hwnd);break;}
 }
 static void activate(HWND hwnd,int dir=1){
     if(screen==TITLE){setScreen(hwnd,MAIN);return;}
-    if(screen==MAIN){if(selection==0){findMaps();setScreen(hwnd,MAPS);}else if(selection==1)settings(hwnd,MAIN);else DestroyWindow(hwnd);}
+    if(screen==MAIN){if(selection==0){findMaps();setScreen(hwnd,MAPS);}else if(selection==1)setScreen(hwnd,AVATAR);else if(selection==2)settings(hwnd,MAIN);else DestroyWindow(hwnd);}
+    else if(screen==AVATAR){
+        if(selection==7){back(hwnd);return;}
+        if(selection==0){preset=(preset<0?(dir>0?0:3):(preset+dir+4)%4);memcpy(avatarColors,presets[preset],sizeof(avatarColors));}
+        else {int& c=avatarColors[selection-1];c=(c+dir+16)%16;preset=-1;}
+        saveAvatar();InvalidateRect(hwnd,NULL,FALSE);
+    }
     else if(screen==MAPS)startMap(hwnd,selection);
     else if(screen==COMPLETE){if(selection==0){findMaps();setScreen(hwnd,MAPS);}else setScreen(hwnd,MAIN);}
     else if(screen==PAUSE){
@@ -695,6 +722,42 @@ static void rectColor(HDC dc,const RECT& r,COLORREF color){
 static void labelAt(HDC dc,const TCHAR* text,RECT r,COLORREF color,UINT flags){
     SetBkMode(dc,TRANSPARENT);SetTextColor(dc,color);DrawText(dc,text,-1,&r,flags|DT_SINGLELINE|DT_VCENTER);
 }
+static void drawAvatarMenu(HDC dc,int w,int h){
+    RECT sub={0,40,w,62};labelAt(dc,TEXT("Avatar editor"),sub,RGB(30,40,55),DT_CENTER);
+    int split=w*3/5,rowH=hi(14,lo(25,(h-83)/8));
+    shownRows=lo(8,hi(1,(h-83)/rowH));
+    if(selection<mapScroll)mapScroll=selection;
+    if(selection>=mapScroll+shownRows)mapScroll=selection-shownRows+1;
+    shownRows=lo(shownRows,8-mapScroll);
+    const TCHAR* parts[]={TEXT("Head"),TEXT("Torso"),TEXT("Left arm"),TEXT("Right arm"),TEXT("Left leg"),TEXT("Right leg")};
+    for(int i=0;i<shownRows;++i){
+        int item=i+mapScroll;RECT rr={6,63+i*rowH,split-5,63+(i+1)*rowH-2};menuRows[i]=rr;
+        rectColor(dc,rr,item==selection?RGB(48,94,153):RGB(244,244,244));
+        TCHAR txt[80];if(item==0)wsprintf(txt,TEXT("Preset: %s"),preset<0?TEXT("Custom"):presetNames[preset]);
+        else if(item==7)lstrcpy(txt,TEXT("Back"));else wsprintf(txt,TEXT("%s: %s"),parts[item-1],colorNames[avatarColors[item-1]]);
+        rr.left+=5;labelAt(dc,txt,rr,item==selection?RGB(255,255,255):RGB(25,35,50),DT_LEFT);
+    }
+    // Render actual 3D avatar using the existing renderer, only on menu repaint.
+    int oldW=W,oldH=H,px=playerX,py=playerY,pz=playerZ,pa=playerYaw,wp=walkPhase;
+    int cx=camX,cy0=camY,cz=camZ;bool walk=walking;
+    int oldsy=sy,oldcy=cy,oldsp=spitch,oldcp=cpitch;
+    if(!spanRecip[1])for(int i=1;i<=MAX_W;++i)spanRecip[i]=65536u/i;
+    W=lo(160,w-split-8)&~1;H=lo(160,h-85);
+    if(W>=32&&H>=32){
+        playerX=playerY=playerZ=0;playerYaw=0;walking=false;
+        camX=70;camY=42;camZ=95;sy=-609;cy=-822;spitch=100;cpitch=1019;
+        for(int i=0;i<W*H;++i)pixels[i]=rgb(180,195,210);
+        memset(zbuffer,0,W*H*sizeof(uint16_t));np=0;addAvatar();
+        for(int i=0;i<np;++i)drawPoly(polys[i]);
+        struct Info{BITMAPINFOHEADER header;DWORD masks[3];} bi={};
+        bi.header.biSize=sizeof(BITMAPINFOHEADER);bi.header.biWidth=W;bi.header.biHeight=-H;bi.header.biPlanes=1;bi.header.biBitCount=16;bi.header.biCompression=BI_BITFIELDS;
+        bi.masks[0]=0xf800;bi.masks[1]=0x07e0;bi.masks[2]=0x001f;
+        StretchDIBits(dc,split+4,65,W,H,0,0,W,H,pixels,(BITMAPINFO*)&bi,DIB_RGB_COLORS,SRCCOPY);
+    }
+    W=oldW;H=oldH;playerX=px;playerY=py;playerZ=pz;playerYaw=pa;walkPhase=wp;walking=walk;
+    camX=cx;camY=cy0;camZ=cz;sy=oldsy;cy=oldcy;spitch=oldsp;cpitch=oldcp;
+    RECT foot={0,h-21,w,h};labelAt(dc,TEXT("Up/down: part   Left/right or Enter: color"),foot,RGB(50,55,65),DT_CENTER);
+}
 static void drawMenu(HDC dc,const RECT& r){
     int w=r.right,h=r.bottom;
     rectColor(dc,r,RGB(214,218,222));
@@ -702,11 +765,12 @@ static void drawMenu(HDC dc,const RECT& r){
     HGDIOBJ old=titleFont?SelectObject(dc,titleFont):NULL;
     labelAt(dc,TEXT("BRAINBLOX"),header,RGB(255,255,255),DT_CENTER);
     if(old)SelectObject(dc,old);
+    if(screen==AVATAR){drawAvatarMenu(dc,w,h);return;}
     if(screen==TITLE){
         RECT mid={0,h/2-35,w,h/2+5};labelAt(dc,TEXT("Sharp Brain Edition"),mid,RGB(45,55,70),DT_CENTER);
         RECT prompt={w/5,h/2+15,w*4/5,h/2+48};rectColor(dc,prompt,RGB(245,245,245));
         labelAt(dc,TEXT("Press ENTER to start"),prompt,RGB(20,40,65),DT_CENTER);
-        RECT footer={0,h-28,w,h};labelAt(dc,TEXT("V10  |  Offline edition"),footer,RGB(70,70,70),DT_CENTER);
+        RECT footer={0,h-28,w,h};labelAt(dc,TEXT("V11  |  Offline edition"),footer,RGB(70,70,70),DT_CENTER);
         shownRows=0;return;
     }
     TCHAR finishHeading[80];wsprintf(finishHeading,TEXT("Level complete! %d sec | %d respawns"),(int)(finishTime/1000),respawns);
@@ -723,7 +787,7 @@ static void drawMenu(HDC dc,const RECT& r){
         TCHAR txt[MAX_PATH+40]={};
         if(screen==MAPS)lstrcpy(txt,mapNames[item]);
         else if(screen==COMPLETE){lstrcpy(txt,item==0?TEXT("Select another map"):TEXT("Main menu"));}
-        else if(screen==MAIN){const TCHAR* x[]={TEXT("Play"),TEXT("Settings"),TEXT("Exit")};lstrcpy(txt,x[item]);}
+        else if(screen==MAIN){const TCHAR* x[]={TEXT("Play"),TEXT("Avatar"),TEXT("Settings"),TEXT("Exit")};lstrcpy(txt,x[item]);}
         else if(screen==PAUSE){const TCHAR* x[]={TEXT("Resume"),TEXT("Respawn"),TEXT("Settings"),TEXT("Return to main menu")};lstrcpy(txt,x[item]);}
         else switch(item){
             case 0:wsprintf(txt,TEXT("Render resolution: %d%% (%dx%d)"),scales[mode],W,H);break;
@@ -744,9 +808,9 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     case WM_CREATE:{
         HDC dc=GetDC(hwnd);memdc=CreateCompatibleDC(dc);ReleaseDC(hwnd,dc);
         if(!memdc)return -1;
-        initPath();readSettings();initAudio();
+        initPath();readSettings();readAvatar();initAudio();
         LOGFONT lf={};lf.lfHeight=-27;lf.lfWeight=FW_BOLD;lstrcpy(lf.lfFaceName,TEXT("Tahoma"));titleFont=CreateFontIndirect(&lf);
-        if(!layout(hwnd)){MessageBox(hwnd,TEXT("RGB565 bitmap allocation failed"),TEXT("BrainBlox V10"),MB_OK);return -1;}
+        if(!layout(hwnd)){MessageBox(hwnd,TEXT("RGB565 bitmap allocation failed"),TEXT("BrainBlox V11"),MB_OK);return -1;}
         loadDemo();setScreen(hwnd,TITLE);return 0;
     }
     case WM_SIZE:if(memdc)layout(hwnd);InvalidateRect(hwnd,NULL,FALSE);return 0;
@@ -789,7 +853,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
             if(wp==VK_UP||wp=='I'||wp=='W')moveSelection(hwnd,-1);
             else if(wp==VK_DOWN||wp=='K'||wp=='S')moveSelection(hwnd,1);
             else if(wp==VK_RETURN||wp==VK_SPACE)activate(hwnd);
-            else if(screen==SETTINGS&&(wp==VK_LEFT||wp==VK_RIGHT||wp=='J'||wp=='L'))activate(hwnd,(wp==VK_LEFT||wp=='J')?-1:1);
+            else if((screen==SETTINGS||screen==AVATAR)&&(wp==VK_LEFT||wp==VK_RIGHT||wp=='J'||wp=='L'))activate(hwnd,(wp==VK_LEFT||wp=='J')?-1:1);
             return 0;
         }
         if(wp==VK_ESCAPE){setScreen(hwnd,PAUSE);return 0;}
@@ -823,7 +887,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
 int WINAPI WinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int){
     WNDCLASS wc={};wc.hInstance=instance;wc.lpszClassName=TEXT("BrainBloxCEProbe");wc.lpfnWndProc=proc;wc.hCursor=LoadCursor(NULL,IDC_ARROW);
     if(!RegisterClass(&wc))return 1;
-    HWND hwnd=CreateWindowEx(0,wc.lpszClassName,TEXT("BrainBlox V10"),WS_POPUP,0,0,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN),NULL,NULL,instance,NULL);
+    HWND hwnd=CreateWindowEx(0,wc.lpszClassName,TEXT("BrainBlox V11"),WS_POPUP,0,0,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN),NULL,NULL,instance,NULL);
     if(!hwnd)return 2;ShowWindow(hwnd,SW_SHOW);SetForegroundWindow(hwnd);SetFocus(hwnd);UpdateWindow(hwnd);
     MSG m={};while(GetMessage(&m,NULL,0,0)>0){TranslateMessage(&m);DispatchMessage(&m);}return (int)m.wParam;
 }
